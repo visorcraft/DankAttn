@@ -821,6 +821,191 @@ static void test_official_conformance_and_posix_confinement() {
               pos_count, neg_count);
 }
 
+static void test_parallel_multi_qsa_and_direct_kv_parity() {
+  // 8-layer Qwen4 fixture (4 GDN + 4 QSA, n_pos=72 > 64 ring wrap, hd=128) exercising
+  // multi-threaded parallel_for_items staging/commit and zero-requant Q8_0 -> kv8 direct copy.
+  Qwen4Geometry g;
+  g.H = 16;
+  g.HC = 2;
+  g.nL = 8;
+  g.vocab = 1024;
+  g.nkv = 2;
+  g.hd = 128;
+  g.ihd = 16;
+  g.ratio = 4;
+  g.nk = 2;
+  g.nv = 4;
+  g.dk = 8;
+  g.dv = 8;
+  g.dconv = 4;
+  g.ple_conv_k = 4;
+  g.ple_ngram = 3;
+  g.cap = 256;
+  g.is_attn = {0u, 1u, 0u, 1u, 0u, 1u, 0u, 1u};
+  g.is_ple = {1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+
+  const uint32_t n_pos = 72u;
+  const uint32_t n_pool = n_pos / g.ratio;
+  const size_t kv_elems = size_t(n_pos) * g.nkv * g.hd;
+  const size_t gdn_c = size_t(2u) * g.nk * g.dk + size_t(g.nv) * g.dv;
+  const size_t gdn_conv_elems = size_t(g.dconv - 1u) * gdn_c;
+  const size_t gdn_state_elems = size_t(g.nv) * g.dv * g.dk;
+  const size_t ple_elems = size_t(g.ple_conv_k - 1u) * g.ple_ngram * g.HC * g.H;
+  const size_t nextn_elems = size_t(g.HC) * g.H;
+
+  std::vector<int32_t> tok_hist(n_pos);
+  std::vector<uint8_t> tok_le(size_t(n_pos) * 4u);
+  for (uint32_t i = 0; i < n_pos; ++i) {
+    const uint32_t tid = 13u + ((i * 11u) % 900u);
+    tok_hist[i] = int32_t(tid);
+    tok_le[size_t(i) * 4u + 0u] = uint8_t(tid & 0xFFu);
+    tok_le[size_t(i) * 4u + 1u] = uint8_t((tid >> 8) & 0xFFu);
+    tok_le[size_t(i) * 4u + 2u] = uint8_t((tid >> 16) & 0xFFu);
+    tok_le[size_t(i) * 4u + 3u] = uint8_t((tid >> 24) & 0xFFu);
+  }
+  std::vector<float> ple_conv(ple_elems, 0.25f);
+  std::vector<float> nextn(nextn_elems, -0.125f);
+
+  for (uint8_t kv_type : {uint8_t(MK_HYBRID_KV_F16), uint8_t(MK_HYBRID_KV_Q8_0)}) {
+    struct LayerData {
+      std::vector<uint8_t> kb, vb;
+      std::vector<float> ring, pool, conv, state;
+    };
+    std::vector<LayerData> ld(g.nL);
+    std::vector<mk_mhsp_layer_t> layers(g.nL);
+    for (uint32_t l = 0; l < g.nL; ++l) {
+      layers[l] = {};
+      layers[l].row.layer_id = uint16_t(l);
+      layers[l].row.pool_stride = g.ratio;
+      layers[l].row.n_pool = n_pool;
+      if (g.is_attn[l]) {
+        std::vector<float> kf(kv_elems), vf(kv_elems);
+        for (size_t i = 0; i < kv_elems; ++i) {
+          kf[i] = std::sin(float(i + l * 17u) * 0.029f) * 2.1f;
+          vf[i] = std::cos(float(i + l * 31u) * 0.019f) * 1.8f;
+        }
+        if (kv_type == MK_HYBRID_KV_F16) {
+          ld[l].kb.resize(kv_elems * 2u);
+          ld[l].vb.resize(kv_elems * 2u);
+          for (size_t i = 0; i < kv_elems; ++i) {
+            uint16_t kh = 0, vh = 0;
+            assert(mk_f32_to_f16_finite(kf[i], &kh) == MK_OK);
+            assert(mk_f32_to_f16_finite(vf[i], &vh) == MK_OK);
+            ld[l].kb[i * 2u] = uint8_t(kh & 0xFFu);
+            ld[l].kb[i * 2u + 1u] = uint8_t(kh >> 8);
+            ld[l].vb[i * 2u] = uint8_t(vh & 0xFFu);
+            ld[l].vb[i * 2u + 1u] = uint8_t(vh >> 8);
+          }
+        } else {
+          uint8_t *kp = nullptr, *vp = nullptr;
+          size_t kl = 0, vl = 0;
+          assert(mk_hybrid_kv_quantize_q8_0(kf.data(), kv_elems, &kp, &kl) == MK_OK);
+          assert(mk_hybrid_kv_quantize_q8_0(vf.data(), kv_elems, &vp, &vl) == MK_OK);
+          ld[l].kb.assign(kp, kp + kl);
+          ld[l].vb.assign(vp, vp + vl);
+          mk_free(kp);
+          mk_free(vp);
+        }
+        ld[l].ring.assign(MK_MHSP_INDEXER_RING_ENTRIES * g.ihd, 0.125f * float(l + 1u));
+        ld[l].pool.assign(size_t(n_pool) * g.ihd, -0.25f * float(l + 1u));
+        layers[l].row.layer_type = MK_MHSP_LAYER_TYPE_QSA;
+        layers[l].row.presence = MK_MHSP_PRESENCE_KV | MK_MHSP_PRESENCE_INDEXER;
+        layers[l].k_bytes = ld[l].kb.data();
+        layers[l].v_bytes = ld[l].vb.data();
+        layers[l].kv_bytes_len = ld[l].kb.size();
+        layers[l].indexer_ring = ld[l].ring.data();
+        layers[l].indexer_ring_len = ld[l].ring.size();
+        layers[l].indexer_pooled_keys = ld[l].pool.data();
+        layers[l].indexer_pooled_len = ld[l].pool.size();
+      } else {
+        ld[l].conv.assign(gdn_conv_elems, 0.05f * float(l + 1u));
+        ld[l].state.assign(gdn_state_elems, -0.1f * float(l + 1u));
+        layers[l].row.layer_type = MK_MHSP_LAYER_TYPE_GDN;
+        layers[l].row.presence = MK_MHSP_PRESENCE_CONV | MK_MHSP_PRESENCE_GDN;
+        layers[l].gdn_conv_state = ld[l].conv.data();
+        layers[l].gdn_conv_len = ld[l].conv.size();
+        layers[l].gdn_state = ld[l].state.data();
+        layers[l].gdn_state_len = ld[l].state.size();
+      }
+    }
+
+    mk_mhsp_page_t page{};
+    std::memcpy(page.envelope.magic, "MHSP", 4);
+    page.envelope.version = 2u;
+    page.envelope.n_pos = n_pos;
+    page.envelope.tmax = g.cap;
+    mk_sha256(tok_le.data(), tok_le.size(), page.envelope.prefix_token_sha256);
+    page.header.hidden = g.H;
+    page.header.n_layers = g.nL;
+    page.header.n_qsa = 4u;
+    page.header.n_gdn = 4u;
+    page.header.n_kv_heads = g.nkv;
+    page.header.head_dim = g.hd;
+    page.header.idx_hd = g.ihd;
+    page.header.idx_kpool = g.ratio;
+    page.header.ple_index = 0u;
+    page.header.hc = g.HC;
+    page.header.gdn_nk = g.nk;
+    page.header.gdn_nv = g.nv;
+    page.header.gdn_dk = g.dk;
+    page.header.gdn_dv = g.dv;
+    page.header.gdn_dconv = g.dconv;
+    page.header.ple_conv_k = g.ple_conv_k;
+    page.header.ple_ngram = g.ple_ngram;
+    page.header.vocab = g.vocab;
+    page.header.kv_type = kv_type;
+    page.layers = layers.data();
+    page.n_layer_rows = layers.size();
+    page.ple_conv = ple_conv.data();
+    page.ple_conv_len = ple_conv.size();
+    page.tok_hist = tok_hist.data();
+    page.tok_hist_len = tok_hist.size();
+    page.last_h_nextn = nextn.data();
+    page.last_h_nextn_len = nextn.size();
+
+    uint8_t* raw = nullptr;
+    size_t raw_len = 0;
+    assert(mk_mhsp_encode(&page, MK_RECURRENT_INT8_G32, &raw, &raw_len) == MK_OK);
+    std::vector<uint8_t> wire(raw, raw + raw_len);
+    mk_free(raw);
+
+    for (bool kv8_mode : {false, true}) {
+      const uint32_t kv_cap = 128u;
+      auto slot = MockQwen4Slot::make(g, kv_cap, kv8_mode, 0xCCu);
+      HydratedQwen4Info info;
+      std::string err;
+      assert(hydrate_qwen4_slot(g, slot.view(), wire.data(), wire.size(), 0u, 8u, &info, &err));
+      assert(info.populated_qsa == 4u && info.populated_gdn == 4u);
+
+      // Direct Q8_0 -> kv8 copy MUST be 100% bit-exact (zero FP32 re-quantization drift)!
+      if (kv_type == MK_HYBRID_KV_Q8_0 && kv8_mode) {
+        const size_t stride_bytes = size_t(kv_cap) * g.nkv * g.hd;
+        const size_t n_blocks = size_t(n_pos) * g.nkv * (g.hd / 32u);
+        for (uint32_t l : {1u, 3u, 5u, 7u}) {
+          const auto* kq = reinterpret_cast<const int8_t*>(slot.Kc_buf[l].data());
+          const auto* ks = reinterpret_cast<const uint16_t*>(slot.Kc_buf[l].data() + stride_bytes);
+          const auto* vq = reinterpret_cast<const int8_t*>(slot.Vc_buf[l].data());
+          const auto* vs = reinterpret_cast<const uint16_t*>(slot.Vc_buf[l].data() + stride_bytes);
+          for (size_t b = 0; b < n_blocks; ++b) {
+            const uint8_t* kblk = ld[l].kb.data() + b * 34u;
+            const uint8_t* vblk = ld[l].vb.data() + b * 34u;
+            const uint16_t exp_ks = uint16_t(kblk[0]) | (uint16_t(kblk[1]) << 8u);
+            const uint16_t exp_vs = uint16_t(vblk[0]) | (uint16_t(vblk[1]) << 8u);
+            assert(ks[b] == exp_ks);
+            assert(vs[b] == exp_vs);
+            assert(std::memcmp(kq + b * 32u, kblk + 2u, 32u) == 0);
+            for (uint32_t j = 0; j < 32u; ++j) {
+              int8_t exp_vq = 0;
+              std::memcpy(&exp_vq, vblk + 2u + j, 1u);
+              assert(vq[b * 32u + vperm(j)] == exp_vq);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 #endif  // DANKATTN_HAS_MONGRELKV
 
 }  // namespace
@@ -843,6 +1028,7 @@ int main() {
     }
   }
   test_atomic_two_phase_failure_zero_mutation();
+  test_parallel_multi_qsa_and_direct_kv_parity();
   test_official_conformance_and_posix_confinement();
 
   // Verify vperm_inv(vperm(d)) == d AND full extract_qwen4_slot -> hydrate_qwen4_slot round-trip

@@ -1562,6 +1562,122 @@ class TestDankAttnMongrelKV(unittest.TestCase):
                         tenant_header=bad_hdr,
                     )
 
+    def test_resident_page_handle_metadata_cache_fast_path(self) -> None:
+        """Resident page_handle hits MUST use cached metadata without re-parsing or re-hashing."""
+        blob = _build_qwen4_mhsp_blob(n_pos=8, quant=HybridRecurrentQuant.INT8_G32)
+        blob_sha = compute_sha256_hex(blob)
+        blob_crc = compute_crc32(blob)
+        parsed = canonical_mk.parse_mongrelkv_page(blob)
+        tok_fp = parsed.envelope.tokenizer_fingerprint.hex()
+        adp_fp = parsed.envelope.adapter_fingerprint.hex()
+
+        pack_cfg = {
+            "num_experts": 16,
+            "ple_layer_ids": [1],
+            "_pack_ple_ngram": 3,
+            "hidden_size": 16,
+            "num_hidden_layers": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": 1024,
+            "hc_count": 2,
+            "indexer_head_dim": 16,
+            "indexer_compress_ratio": 4,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 8,
+            "linear_value_head_dim": 8,
+            "linear_conv_kernel_dim": 4,
+            "layer_types": ["linear_attention", "full_attention"],
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            policy = mk_bridge.MongrelKVServerPolicy(
+                allowed_dir=td,
+                supported_arch="qwen4",
+                pack_config=pack_cfg,
+                cap=128,
+            )
+            store = mk_bridge.MongrelKVPageStore()
+            entry = store.register(blob, policy=policy, tenant_id="tenant-fast")
+            self.assertIsNotNone(entry.envelope)
+            self.assertIsNotNone(entry.header)
+            self.assertEqual(len(entry.layer_types), 2)
+
+            # On resident handle hits, neither parse_mongrelkv_page nor verify_page_security may run!
+            with (
+                patch.object(
+                    mk_bridge,
+                    "parse_mongrelkv_page",
+                    side_effect=AssertionError("must not re-parse on handle hit"),
+                ),
+                patch.object(
+                    mk_bridge,
+                    "verify_page_security",
+                    side_effect=AssertionError("must not re-hash on handle hit"),
+                ),
+            ):
+                prep = mk_bridge.prepare_mongrel_kv_request(
+                    {
+                        "mongrel_kv": {
+                            "page_handle": entry.handle,
+                            "expected_crc32": blob_crc,
+                            "expected_sha256": blob_sha,
+                            "expected_tokenizer_fingerprint": tok_fp,
+                            "expected_adapter_fingerprint": adp_fp,
+                        }
+                    },
+                    policy,
+                    model_key="qwen4-fast",
+                    num_prompt_tokens=4,
+                    is_chat=True,
+                    page_store=store,
+                    tenant_header="tenant-fast",
+                )
+                self.assertIsNotNone(prep)
+                assert prep is not None
+                self.assertEqual(prep.n_pos, 8)
+                self.assertEqual(prep.page_sha256, blob_sha)
+                self.assertEqual(prep.wire_bytes, blob)
+
+                # Fail-closed checks still enforced in O(1) against cached metadata!
+                for bad_opts in (
+                    {"expected_crc32": blob_crc ^ 1},
+                    {"expected_sha256": "0" * 64},
+                    {"expected_base_fingerprint": "1" * 64},
+                    {"expected_tokenizer_fingerprint": "f" * 64},
+                    {"expected_adapter_fingerprint": "e" * 64},
+                    {"pos_offset": 1},
+                ):
+                    with self.assertRaises(mk_bridge.MongrelKVRequestError):
+                        mk_bridge.prepare_mongrel_kv_request(
+                            {"mongrel_kv": {"page_handle": entry.handle, **bad_opts}},
+                            policy,
+                            model_key="qwen4-fast",
+                            num_prompt_tokens=4,
+                            is_chat=True,
+                            page_store=store,
+                            tenant_header="tenant-fast",
+                        )
+
+                # Geometry mismatch against a mutated pack_config still fails closed without re-parsing!
+                bad_policy = mk_bridge.MongrelKVServerPolicy(
+                    allowed_dir=td,
+                    supported_arch="qwen4",
+                    pack_config={**pack_cfg, "hidden_size": 32},
+                    cap=128,
+                )
+                with self.assertRaises(mk_bridge.MongrelKVRequestError):
+                    mk_bridge.prepare_mongrel_kv_request(
+                        {"mongrel_kv_page_handle": entry.handle},
+                        bad_policy,
+                        model_key="qwen4-fast",
+                        num_prompt_tokens=4,
+                        is_chat=True,
+                        page_store=store,
+                        tenant_header="tenant-fast",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

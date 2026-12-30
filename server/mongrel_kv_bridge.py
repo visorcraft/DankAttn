@@ -7,6 +7,7 @@ directly with zero duplicated wire codec or security code.
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
@@ -26,7 +27,9 @@ try:
         CascadeStatePage,
         LoadedMongrelKVPage,
         MongrelKVError,
+        MongrelKVIntegrityError,
         MongrelKVPage,
+        MongrelKVSecurityError,
         Qwen4StatePage,
         compute_mongrelkv_cache_key,
         extract_chat_system_prompt,
@@ -39,7 +42,9 @@ try:
     from mongrelkv.security import (
         MAX_MANIFEST_BYTES,
         MAX_MONGREL_KV_BLOB_BYTES,
+        _normalize_hex_digest,
         _open_confined_parent_dirfd,
+        _parse_expected_crc32,
         _read_confined_leaf,
         parse_strict_json_object,
     )
@@ -53,7 +58,9 @@ except ImportError:
     CascadeStatePage = None
     LoadedMongrelKVPage = None
     MongrelKVError = ValueError
+    MongrelKVIntegrityError = ValueError
     MongrelKVPage = None
+    MongrelKVSecurityError = ValueError
     Qwen4StatePage = None
     compute_mongrelkv_cache_key = None
     extract_chat_system_prompt = None
@@ -64,7 +71,9 @@ except ImportError:
     verify_page_security = None
     MAX_MANIFEST_BYTES = 4 * 1024 * 1024
     MAX_MONGREL_KV_BLOB_BYTES = 256 * 1024 * 1024
+    _normalize_hex_digest = None
     _open_confined_parent_dirfd = None
+    _parse_expected_crc32 = None
     _read_confined_leaf = None
     parse_strict_json_object = None
 
@@ -349,6 +358,9 @@ class ResidentMongrelKVPage:
     crc32: int
     n_pos: int
     wire_bytes: bytes
+    envelope: Any = None
+    header: Any = None
+    layer_types: tuple[tuple[int, int], ...] = ()
 
 
 class MongrelKVPageStore:
@@ -404,7 +416,7 @@ class MongrelKVPageStore:
             raise MongrelKVRequestError(
                 f"Unsupported architecture: {type(page).__name__} pages are not supported on Qwen4 (expected MHSP)"
             )
-        _validate_qwen4_pack_geometry(page, policy.pack_config)
+        layer_types_map = _validate_qwen4_pack_geometry(page, policy.pack_config)
         n_pos = int(page.envelope.n_pos)
         if n_pos + 9 > policy.cap:
             raise MongrelKVRequestError(f"MHSP prefix ({n_pos}) exceeds serving context capacity ({policy.cap})")
@@ -422,6 +434,9 @@ class MongrelKVPageStore:
             crc32=crc_val,
             n_pos=n_pos,
             wire_bytes=bytes(wire_bytes),
+            envelope=page.envelope,
+            header=page.header,
+            layer_types=tuple(sorted(layer_types_map.items())),
         )
         key = (tenant_id, hid)
         with self._lock:
@@ -871,38 +886,15 @@ def enforce_chat_thinking_disabled(body: Mapping[str, Any]) -> bool:
     return True
 
 
-def _validate_qwen4_pack_geometry(
-    page: Any, pack_config: Mapping[str, Any] | None
+def _validate_qwen4_header_and_layers(
+    hdr: Any,
+    layer_types_map: Mapping[int, int],
+    pack_config: Mapping[str, Any] | None,
 ) -> None:
-    """Validate MHSP header, layer completeness, and MoE/PLE/layer_types against Qwen4 pack."""
-    hdr = page.header
-    seen: set[int] = set()
-    layer_types_map: dict[int, int] = {}
-    for layer in page.layers:
-        ltype = layer.row.layer_type
-        if ltype == MHSP_LAYER_TYPE_MTP:
-            continue
-        lid = int(layer.row.layer_id)
-        if lid < 0 or lid >= hdr.n_layers or lid in seen:
-            raise MongrelKVRequestError(
-                f"MHSP layer_id {lid} is out of range or duplicated"
-            )
-        seen.add(lid)
-        layer_types_map[lid] = ltype
-        if ltype == MHSP_LAYER_TYPE_QSA:
-            if layer.k_bytes is None or layer.v_bytes is None or layer.indexer is None:
-                raise MongrelKVRequestError(
-                    f"MHSP QSA layer {lid} is missing required KV or indexer state"
-                )
-        elif ltype == MHSP_LAYER_TYPE_GDN and (
-            layer.gdn is None or layer.gdn.conv_state is None or layer.gdn.state is None
-        ):
-            raise MongrelKVRequestError(
-                f"MHSP GDN layer {lid} is missing required conv_state or recurrent state"
-            )
-    if len(seen) != hdr.n_layers:
+    """Validate MHSP header and layer map against DankAttn's loaded Qwen4 pack."""
+    if len(layer_types_map) != hdr.n_layers:
         raise MongrelKVRequestError(
-            f"MHSP page populates {len(seen)} layers, expected {hdr.n_layers}"
+            f"MHSP page populates {len(layer_types_map)} layers, expected {hdr.n_layers}"
         )
 
     # DankAttn Qwen4 Metal 4 engine constants (engine/serve.inc:348-350).
@@ -991,6 +983,70 @@ def _validate_qwen4_pack_geometry(
                 raise MongrelKVRequestError(
                     f"MHSP layer {lid} is non-GDN, but loaded Qwen4 pack layer {lid} is linear_attention"
                 )
+
+
+def _validate_qwen4_pack_geometry(
+    page: Any, pack_config: Mapping[str, Any] | None
+) -> dict[int, int]:
+    """Validate MHSP header, layer completeness, and MoE/PLE/layer_types against Qwen4 pack."""
+    hdr = page.header
+    seen: set[int] = set()
+    layer_types_map: dict[int, int] = {}
+    for layer in page.layers:
+        ltype = layer.row.layer_type
+        if ltype == MHSP_LAYER_TYPE_MTP:
+            continue
+        lid = int(layer.row.layer_id)
+        if lid < 0 or lid >= hdr.n_layers or lid in seen:
+            raise MongrelKVRequestError(
+                f"MHSP layer_id {lid} is out of range or duplicated"
+            )
+        seen.add(lid)
+        layer_types_map[lid] = ltype
+        if ltype == MHSP_LAYER_TYPE_QSA:
+            if layer.k_bytes is None or layer.v_bytes is None or layer.indexer is None:
+                raise MongrelKVRequestError(
+                    f"MHSP QSA layer {lid} is missing required KV or indexer state"
+                )
+        elif ltype == MHSP_LAYER_TYPE_GDN and (
+            layer.gdn is None or layer.gdn.conv_state is None or layer.gdn.state is None
+        ):
+            raise MongrelKVRequestError(
+                f"MHSP GDN layer {lid} is missing required conv_state or recurrent state"
+            )
+    _validate_qwen4_header_and_layers(hdr, layer_types_map, pack_config)
+    return layer_types_map
+
+
+def _verify_resident_page_expectations(
+    entry: ResidentMongrelKVPage, opts: MongrelKVRequestOptions
+) -> None:
+    """Verify per-request integrity/fingerprint expectations against cached resident page metadata."""
+    if opts.expected_crc32 is not None:
+        want_crc = _parse_expected_crc32(opts.expected_crc32)
+        if not hmac.compare_digest(f"{entry.crc32:08x}", f"{want_crc:08x}"):
+            raise MongrelKVIntegrityError(
+                f"MongrelKV CRC32 mismatch: got 0x{entry.crc32:08x}, expected 0x{want_crc:08x}"
+            )
+    if opts.expected_sha256 is not None:
+        want_sha = _normalize_hex_digest(opts.expected_sha256, "expected_sha256")
+        if not hmac.compare_digest(entry.sha256, want_sha):
+            raise MongrelKVIntegrityError(
+                "MongrelKV SHA-256 mismatch against expected_sha256"
+            )
+    if opts.expected_base_fingerprint is not None:
+        raise MongrelKVSecurityError(
+            "base_fingerprint verification requires nested manifest.base_fingerprint provenance"
+        )
+    if (
+        opts.expected_tokenizer_fingerprint is not None
+        or opts.expected_adapter_fingerprint is not None
+    ):
+        entry.envelope.verify_fingerprints(
+            expected_model=None,
+            expected_tokenizer=opts.expected_tokenizer_fingerprint,
+            expected_adapter=opts.expected_adapter_fingerprint,
+        )
 
 
 def _load_confined_verified_page_and_raw_bytes(
@@ -1141,6 +1197,7 @@ def prepare_mongrel_kv_request(
                 raise MongrelKVRequestError("X-Tenant-Id header conflicts with mongrel_kv.tenant_id")
             effective_tenant = tenant_header
 
+    resident_hit: ResidentMongrelKVPage | None = None
     try:
         if opts.page_handle is not None:
             if page_store is None:
@@ -1153,24 +1210,38 @@ def prepare_mongrel_kv_request(
             if entry is None:
                 raise MongrelKVRequestError("mongrel_kv page_handle not found for this tenant")
             raw_wire_bytes = entry.wire_bytes
-            page = parse_mongrelkv_page(raw_wire_bytes, strict_bolt_geometry=opts.strict_bolt_geometry)
-            blob_sha256, blob_crc32 = verify_page_security(
-                raw_wire_bytes,
-                page,
-                expected_crc32=opts.expected_crc32,
-                expected_sha256=opts.expected_sha256,
-                expected_base_fingerprint=opts.expected_base_fingerprint,
-                expected_tokenizer_fingerprint=opts.expected_tokenizer_fingerprint,
-                expected_adapter_fingerprint=opts.expected_adapter_fingerprint,
-            )
-            loaded = LoadedMongrelKVPage(
-                page=page,
-                sha256=blob_sha256,
-                crc32=blob_crc32,
-                nbytes=len(raw_wire_bytes),
-                manifest=None,
-                source_path=Path(opts.page_handle),
-            )
+            if entry.envelope is not None and entry.header is not None:
+                _verify_resident_page_expectations(entry, opts)
+                loaded = LoadedMongrelKVPage(
+                    page=None,
+                    sha256=entry.sha256,
+                    crc32=entry.crc32,
+                    nbytes=len(raw_wire_bytes),
+                    manifest=None,
+                    source_path=Path(opts.page_handle),
+                )
+                resident_hit = entry
+            else:
+                page = parse_mongrelkv_page(
+                    raw_wire_bytes, strict_bolt_geometry=opts.strict_bolt_geometry
+                )
+                blob_sha256, blob_crc32 = verify_page_security(
+                    raw_wire_bytes,
+                    page,
+                    expected_crc32=opts.expected_crc32,
+                    expected_sha256=opts.expected_sha256,
+                    expected_base_fingerprint=opts.expected_base_fingerprint,
+                    expected_tokenizer_fingerprint=opts.expected_tokenizer_fingerprint,
+                    expected_adapter_fingerprint=opts.expected_adapter_fingerprint,
+                )
+                loaded = LoadedMongrelKVPage(
+                    page=page,
+                    sha256=blob_sha256,
+                    crc32=blob_crc32,
+                    nbytes=len(raw_wire_bytes),
+                    manifest=None,
+                    source_path=Path(opts.page_handle),
+                )
         else:
             loaded, raw_wire_bytes = _load_confined_verified_page_and_raw_bytes(
                 opts.page,
@@ -1197,30 +1268,43 @@ def prepare_mongrel_kv_request(
     except MongrelKVError as exc:
         raise MongrelKVRequestError(str(exc)) from exc
 
-    page = loaded.page
-    if isinstance(page, (MongrelKVPage, CascadeStatePage)):
-        raise MongrelKVRequestError(
-            f"Unsupported architecture: {type(page).__name__} pages are not supported on Qwen4 (expected MHSP)"
+    if resident_hit is not None:
+        if resident_hit.page_format != "mhsp":
+            raise MongrelKVRequestError(
+                f"Unsupported architecture: {resident_hit.page_format!r} pages are not supported on Qwen4 (expected MHSP)"
+            )
+        if opts.pos_offset != 0:
+            raise MongrelKVRequestError(
+                "Non-zero pos_offset is unsupported for MHSP hybrid recurrent-state pages"
+            )
+        _validate_qwen4_header_and_layers(
+            resident_hit.header, dict(resident_hit.layer_types), policy.pack_config
         )
-    if not isinstance(page, Qwen4StatePage):
-        raise MongrelKVRequestError(
-            f"Unsupported MongrelKV page type: {type(page).__name__}"
-        )
-    if opts.pos_offset != 0:
-        raise MongrelKVRequestError(
-            "Non-zero pos_offset is unsupported for MHSP hybrid recurrent-state pages"
-        )
-    manifest = getattr(loaded, "manifest", None)
-    if isinstance(manifest, Mapping) and manifest.get("captured_token_origin") not in (
-        None,
-        0,
-    ):
-        raise MongrelKVRequestError(
-            "MHSP hybrid-state manifests require captured_token_origin to be unset or 0"
-        )
-    _validate_qwen4_pack_geometry(page, policy.pack_config)
-
-    n_pos = int(page.envelope.n_pos)
+        n_pos = int(resident_hit.n_pos)
+    else:
+        page = loaded.page
+        if isinstance(page, (MongrelKVPage, CascadeStatePage)):
+            raise MongrelKVRequestError(
+                f"Unsupported architecture: {type(page).__name__} pages are not supported on Qwen4 (expected MHSP)"
+            )
+        if not isinstance(page, Qwen4StatePage):
+            raise MongrelKVRequestError(
+                f"Unsupported MongrelKV page type: {type(page).__name__}"
+            )
+        if opts.pos_offset != 0:
+            raise MongrelKVRequestError(
+                "Non-zero pos_offset is unsupported for MHSP hybrid recurrent-state pages"
+            )
+        manifest = getattr(loaded, "manifest", None)
+        if isinstance(manifest, Mapping) and manifest.get("captured_token_origin") not in (
+            None,
+            0,
+        ):
+            raise MongrelKVRequestError(
+                "MHSP hybrid-state manifests require captured_token_origin to be unset or 0"
+            )
+        _validate_qwen4_pack_geometry(page, policy.pack_config)
+        n_pos = int(page.envelope.n_pos)
     if (
         num_prompt_tokens is not None
         and n_pos + int(num_prompt_tokens) + 9 > policy.cap

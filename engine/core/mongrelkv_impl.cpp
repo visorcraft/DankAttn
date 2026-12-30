@@ -2,11 +2,17 @@
 #define MONGRELKV_IMPLEMENTATION
 #include "mongrelkv.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <thread>
+
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#endif
 
 namespace dankattn::mongrelkv {
 
@@ -49,64 +55,205 @@ inline bool all_finite(const float* p, size_t n) {
   return true;
 }
 
-// Pack one FP32 [n_pos, nkv, hd] tensor into DankAttn's BF16 Kc or vperm'd Vc layout.
-bool pack_bf16_kv(const float* src,
-                  uint32_t n_pos,
-                  uint32_t nkv,
-                  uint32_t hd,
-                  bool apply_vperm,
-                  std::vector<uint16_t>& dst,
-                  std::string* out_err) {
-  const size_t total = size_t(n_pos) * nkv * hd;
-  dst.resize(total);
-  for (size_t row = 0; row < size_t(n_pos) * nkv; ++row) {
-    const float* r = src + row * hd;
-    uint16_t* o = dst.data() + row * hd;
-    for (uint32_t d = 0; d < hd; ++d) {
-      uint16_t bf = 0;
-      if (mk_f32_to_bf16_finite(r[d], &bf) != MK_OK) {
-        set_err(out_err, "non-finite value or BF16 overflow during KV packing");
-        return false;
-      }
-      o[apply_vperm ? vperm(d) : d] = bf;
-    }
+template <typename Fn>
+void parallel_for_items(size_t count, Fn&& fn) {
+  if (count == 0u) return;
+  if (count == 1u) {
+    fn(0u);
+    return;
   }
-  return true;
+#if defined(__APPLE__)
+  struct Ctx {
+    Fn* f;
+  };
+  Ctx ctx{&fn};
+  dispatch_apply_f(count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &ctx,
+                   [](void* p, size_t idx) { (*static_cast<Ctx*>(p)->f)(idx); });
+#else
+  const unsigned hw = std::thread::hardware_concurrency();
+  const size_t n_threads = std::min<size_t>(count, std::max<size_t>(1u, size_t(hw ? hw : 4u)));
+  if (n_threads <= 1u) {
+    for (size_t i = 0; i < count; ++i) fn(i);
+    return;
+  }
+  std::atomic<size_t> next_idx{0u};
+  struct JoinAll {
+    std::vector<std::thread> threads;
+    ~JoinAll() {
+      for (auto& t : threads) {
+        if (t.joinable()) t.join();
+      }
+    }
+  } pool;
+  pool.threads.reserve(n_threads - 1u);
+  auto worker = [&]() {
+    while (true) {
+      const size_t i = next_idx.fetch_add(1u, std::memory_order_relaxed);
+      if (i >= count) break;
+      fn(i);
+    }
+  };
+  for (size_t t = 0; t + 1u < n_threads; ++t) {
+    pool.threads.emplace_back(worker);
+  }
+  worker();
+#endif
 }
 
-// Pack one FP32 [n_pos, nkv, hd] tensor into DankAttn's kv8 (Q8_0) layout matching attn.metal:116-125:
+// Convert MHSP F16 or Q8_0 wire KV bytes directly into DankAttn's BF16 Kc or vperm'd Vc layout
+// without materializing a full-layer FP32 tensor.
+bool pack_wire_kv_to_bf16(const uint8_t* wire,
+                          size_t wire_len,
+                          uint8_t kv_type,
+                          uint32_t n_pos,
+                          uint32_t nkv,
+                          uint32_t hd,
+                          bool apply_vperm,
+                          std::vector<uint16_t>& dst,
+                          std::string* out_err) {
+  if (!wire || hd == 0u || (apply_vperm && (hd % 32u) != 0u)) {
+    set_err(out_err, "invalid MHSP KV wire buffer or head_dim");
+    return false;
+  }
+  const size_t rows = size_t(n_pos) * nkv;
+  const size_t total = rows * hd;
+  if (kv_type == MK_HYBRID_KV_F16) {
+    if (wire_len != total * 2u) {
+      set_err(out_err, "MHSP F16 KV wire byte length mismatch");
+      return false;
+    }
+    dst.resize(total);
+    for (size_t row = 0; row < rows; ++row) {
+      const uint8_t* src_r = wire + row * hd * 2u;
+      uint16_t* dst_r = dst.data() + row * hd;
+      for (uint32_t d = 0; d < hd; ++d) {
+        const uint16_t f16_bits =
+            uint16_t(src_r[d * 2u]) | (uint16_t(src_r[d * 2u + 1u]) << 8u);
+        float v = 0.0f;
+        if (mk_f16_to_f32_finite(f16_bits, &v) != MK_OK) {
+          set_err(out_err, "non-finite FP16 value during direct BF16 KV packing");
+          return false;
+        }
+        uint16_t bf = 0;
+        if (mk_f32_to_bf16_finite(v, &bf) != MK_OK) {
+          set_err(out_err, "non-finite value or BF16 overflow during KV packing");
+          return false;
+        }
+        dst_r[apply_vperm ? vperm(d) : d] = bf;
+      }
+    }
+    return true;
+  }
+  if (kv_type == MK_HYBRID_KV_Q8_0) {
+    if ((hd % 32u) != 0u) {
+      set_err(out_err, "MHSP Q8_0 KV requires head_dim to be a multiple of 32");
+      return false;
+    }
+    const size_t total_blocks = rows * size_t(hd / 32u);
+    if (wire_len != total_blocks * 34u) {
+      set_err(out_err, "MHSP Q8_0 KV wire byte length mismatch");
+      return false;
+    }
+    dst.resize(total);
+    for (size_t b = 0; b < total_blocks; ++b) {
+      const uint8_t* blk = wire + b * 34u;
+      const uint16_t s_bits = uint16_t(blk[0]) | (uint16_t(blk[1]) << 8u);
+      float scale = 0.0f;
+      if (mk_f16_to_f32_finite(s_bits, &scale) != MK_OK) {
+        set_err(out_err, "non-finite FP16 scale during direct Q8_0->BF16 KV packing");
+        return false;
+      }
+      uint16_t* dst_blk = dst.data() + b * 32u;
+      const uint8_t* q_src = blk + 2u;
+      for (uint32_t j = 0; j < 32u; ++j) {
+        int8_t qv = 0;
+        std::memcpy(&qv, q_src + j, 1u);
+        uint16_t bf = 0;
+        if (mk_f32_to_bf16_finite(float(qv) * scale, &bf) != MK_OK) {
+          set_err(out_err, "non-finite value or BF16 overflow during Q8_0->BF16 KV packing");
+          return false;
+        }
+        dst_blk[apply_vperm ? vperm(j) : j] = bf;
+      }
+    }
+    return true;
+  }
+  set_err(out_err, "unsupported MHSP wire kv_type");
+  return false;
+}
+
+// Convert MHSP F16 or Q8_0 wire KV bytes directly into DankAttn's kv8 (Q8_0) layout
+// matching attn.metal:116-125 without materializing a full-layer FP32 tensor:
 //   data:   [n_pos][nkv][hd] int8 (with vperm(d) for Vc, staying inside each 32-dim group)
 //   scales: [n_pos][nkv][hd / 32] IEEE-754 FP16 (written after kv_cap * nkv * hd bytes)
-bool pack_kv8_kv(const float* src,
-                 uint32_t n_pos,
-                 uint32_t nkv,
-                 uint32_t hd,
-                 bool apply_vperm,
-                 std::vector<int8_t>& out_q,
-                 std::vector<uint16_t>& out_scales,
-                 std::string* out_err) {
-  if (hd == 0 || (hd % 32u) != 0u) {
+bool pack_wire_kv_to_kv8(const uint8_t* wire,
+                         size_t wire_len,
+                         uint8_t kv_type,
+                         uint32_t n_pos,
+                         uint32_t nkv,
+                         uint32_t hd,
+                         bool apply_vperm,
+                         std::vector<int8_t>& out_q,
+                         std::vector<uint16_t>& out_scales,
+                         std::string* out_err) {
+  if (!wire || hd == 0u || (hd % 32u) != 0u) {
     set_err(out_err, "kv8 packing requires head_dim to be a non-zero multiple of 32");
     return false;
   }
   const uint32_t ng = hd / 32u;
   const size_t rows = size_t(n_pos) * nkv;
-  out_q.resize(rows * hd);
-  out_scales.resize(rows * ng);
+  const size_t total_blocks = rows * ng;
 
-  for (size_t row = 0; row < rows; ++row) {
-    const float* r = src + row * hd;
-    int8_t* qrow = out_q.data() + row * hd;
-    uint16_t* srow = out_scales.data() + row * ng;
-    for (uint32_t g = 0; g < ng; ++g) {
-      const uint32_t d0 = g * 32u;
+  if (kv_type == MK_HYBRID_KV_Q8_0) {
+    if (wire_len != total_blocks * 34u) {
+      set_err(out_err, "MHSP Q8_0 KV wire byte length mismatch");
+      return false;
+    }
+    out_q.resize(rows * hd);
+    out_scales.resize(total_blocks);
+    for (size_t b = 0; b < total_blocks; ++b) {
+      const uint8_t* blk = wire + b * 34u;
+      const uint16_t s_bits = uint16_t(blk[0]) | (uint16_t(blk[1]) << 8u);
+      if ((s_bits & 0x7C00u) == 0x7C00u) {
+        set_err(out_err, "non-finite FP16 scale during direct kv8 KV packing");
+        return false;
+      }
+      out_scales[b] = s_bits;
+      int8_t* dst_blk = out_q.data() + b * 32u;
+      if (!apply_vperm) {
+        std::memcpy(dst_blk, blk + 2u, 32u);
+      } else {
+        const uint8_t* q_src = blk + 2u;
+        for (uint32_t j = 0; j < 32u; ++j) {
+          int8_t qv = 0;
+          std::memcpy(&qv, q_src + j, 1u);
+          dst_blk[vperm(j)] = qv;
+        }
+      }
+    }
+    return true;
+  }
+
+  if (kv_type == MK_HYBRID_KV_F16) {
+    if (wire_len != rows * hd * 2u) {
+      set_err(out_err, "MHSP F16 KV wire byte length mismatch");
+      return false;
+    }
+    out_q.resize(rows * hd);
+    out_scales.resize(total_blocks);
+    for (size_t b = 0; b < total_blocks; ++b) {
+      float vals[32];
       float amax = 0.0f;
+      const uint8_t* f16_blk = wire + b * 64u;
       for (uint32_t j = 0; j < 32u; ++j) {
-        const float v = r[d0 + j];
-        if (!std::isfinite(v)) {
-          set_err(out_err, "non-finite value during kv8 KV packing");
+        const uint16_t bits =
+            uint16_t(f16_blk[j * 2u]) | (uint16_t(f16_blk[j * 2u + 1u]) << 8u);
+        float v = 0.0f;
+        if (mk_f16_to_f32_finite(bits, &v) != MK_OK) {
+          set_err(out_err, "non-finite FP16 value during kv8 KV packing");
           return false;
         }
+        vals[j] = v;
         const float av = std::fabs(v);
         if (av > amax) amax = av;
       }
@@ -121,20 +268,23 @@ bool pack_kv8_kv(const float* src,
         s_f16 = 0x0001u;
         sd = mk_f16_to_f32(s_f16);
       }
-      srow[g] = s_f16;
+      out_scales[b] = s_f16;
+      int8_t* dst_blk = out_q.data() + b * 32u;
       for (uint32_t j = 0; j < 32u; ++j) {
-        const uint32_t d = d0 + j;
         int q = 0;
         if (sd > 0.0f) {
-          const float scaled = std::rint(r[d] / sd);
+          const float scaled = std::rint(vals[j] / sd);
           const float clamped = std::max(-127.0f, std::min(127.0f, scaled));
           q = static_cast<int>(clamped);
         }
-        qrow[apply_vperm ? vperm(d) : d] = static_cast<int8_t>(q);
+        dst_blk[apply_vperm ? vperm(j) : j] = static_cast<int8_t>(q);
       }
     }
+    return true;
   }
-  return true;
+
+  set_err(out_err, "unsupported MHSP wire kv_type");
+  return false;
 }
 
 bool validate_mkkv_wire_fail_closed(const uint8_t* wire, size_t wire_len, std::string* out_err) {
@@ -145,16 +295,6 @@ bool validate_mkkv_wire_fail_closed(const uint8_t* wire, size_t wire_len, std::s
     return false;
   }
   mg.valid = true;
-  for (uint16_t i = 0; i < mg.page.n_layers; ++i) {
-    const auto& lv = mg.page.layers[i];
-    const size_t elems = size_t(mg.page.n_tokens) * mg.page.n_kv_heads * lv.head_dim;
-    std::vector<float> k(elems), v(elems);
-    const mk_status_t dq = mk_mkkv_dequantize_layer(&mg.page, i, k.data(), v.data(), elems);
-    if (dq != MK_OK) {
-      set_err(out_err, std::string("invalid MKKV layer payload: ") + mk_status_str(dq));
-      return false;
-    }
-  }
   return true;
 }
 
@@ -315,30 +455,19 @@ bool hydrate_qwen4_slot(const Qwen4Geometry& geom,
   }
 
   // Validate token history and PLE / Next-N global tensors.
+  // Note: mk_mhsp_decode already verified SHA-256(le32(tok_hist)) == envelope.prefix_token_sha256.
   if (!mg.page.tok_hist || mg.page.tok_hist_len != n_pos) {
     set_err(out_err, "MHSP missing tok_hist");
     return false;
   }
   std::vector<uint32_t> staged_tok_hist(n_pos);
-  std::vector<uint8_t> tok_le_bytes(size_t(n_pos) * 4u);
   for (uint32_t i = 0; i < n_pos; ++i) {
     const int32_t tid = mg.page.tok_hist[i];
     if (tid < 0 || uint32_t(tid) >= geom.vocab) {
       set_err(out_err, "MHSP tok_hist contains token ID outside model vocabulary");
       return false;
     }
-    const uint32_t u = uint32_t(tid);
-    staged_tok_hist[i] = u;
-    tok_le_bytes[size_t(i) * 4u + 0u] = uint8_t(u & 0xFFu);
-    tok_le_bytes[size_t(i) * 4u + 1u] = uint8_t((u >> 8) & 0xFFu);
-    tok_le_bytes[size_t(i) * 4u + 2u] = uint8_t((u >> 16) & 0xFFu);
-    tok_le_bytes[size_t(i) * 4u + 3u] = uint8_t((u >> 24) & 0xFFu);
-  }
-  uint8_t tok_digest[MK_SHA256_BYTES];
-  mk_sha256(tok_le_bytes.data(), tok_le_bytes.size(), tok_digest);
-  if (!mk_ct_eq(tok_digest, mg.page.envelope.prefix_token_sha256, MK_SHA256_BYTES)) {
-    set_err(out_err, "MHSP envelope prefix_token_sha256 mismatches SHA-256(le32(tok_hist))");
-    return false;
+    staged_tok_hist[i] = uint32_t(tid);
   }
 
   const size_t ple_hist_rows = size_t(geom.ple_conv_k - 1u) * geom.ple_ngram;
@@ -364,6 +493,11 @@ bool hydrate_qwen4_slot(const Qwen4Geometry& geom,
     return false;
   }
 
+  struct QsaTask {
+    size_t row_idx = 0;
+    uint32_t lid = 0;
+    uint32_t expected_pool = 0;
+  };
   struct StagedQsa {
     uint32_t lid = 0;
     std::vector<uint16_t> k_bf16;
@@ -373,16 +507,19 @@ bool hydrate_qwen4_slot(const Qwen4Geometry& geom,
     std::vector<int8_t> v_q8;
     std::vector<uint16_t> v_scales;
     std::vector<uint16_t> rawk_bf16; // [n_pos * ihd]
-    std::vector<float> bk_f32;       // [n_pool * ihd]
+    const float* bk_f32 = nullptr;   // borrowed from mg.page ([n_pool * ihd])
+    size_t bk_elems = 0;
     uint32_t n_pool = 0;
   };
   struct StagedGdn {
     uint32_t lid = 0;
-    std::vector<float> conv_f32;
-    std::vector<float> state_f32;
+    const float* conv_f32 = nullptr;  // borrowed from mg.page
+    size_t conv_elems = 0;
+    const float* state_f32 = nullptr; // borrowed from mg.page
+    size_t state_elems = 0;
   };
 
-  std::vector<StagedQsa> staged_qsa;
+  std::vector<QsaTask> qsa_tasks;
   std::vector<StagedGdn> staged_gdn;
   std::vector<uint8_t> seen(geom.nL, 0u);
   bool mtp_present = false;
@@ -439,56 +576,7 @@ bool hydrate_qwen4_slot(const Qwen4Geometry& geom,
         set_err(out_err, "target Qwen4 bk buffer is null or too small");
         return false;
       }
-
-      std::vector<float> k_f32(kv_elems), v_f32(kv_elems);
-      if (mk_hybrid_kv_dequantize(ml.k_bytes, ml.kv_bytes_len, hdr.kv_type, n_pos, geom.nkv, geom.hd,
-                                  k_f32.data(), kv_elems) != MK_OK ||
-          mk_hybrid_kv_dequantize(ml.v_bytes, ml.kv_bytes_len, hdr.kv_type, n_pos, geom.nkv, geom.hd,
-                                  v_f32.data(), kv_elems) != MK_OK) {
-        set_err(out_err, "failed to dequantize finite MHSP QSA K/V payload");
-        return false;
-      }
-
-      StagedQsa sq;
-      sq.lid = lid;
-      sq.n_pool = expected_pool;
-      if (slot.kv8) {
-        if (!pack_kv8_kv(k_f32.data(), n_pos, geom.nkv, geom.hd, false, sq.k_q8, sq.k_scales, out_err) ||
-            !pack_kv8_kv(v_f32.data(), n_pos, geom.nkv, geom.hd, true, sq.v_q8, sq.v_scales, out_err)) {
-          return false;
-        }
-      } else {
-        if (!pack_bf16_kv(k_f32.data(), n_pos, geom.nkv, geom.hd, false, sq.k_bf16, out_err) ||
-            !pack_bf16_kv(v_f32.data(), n_pos, geom.nkv, geom.hd, true, sq.v_bf16, out_err)) {
-          return false;
-        }
-      }
-
-      // Raw indexer keys: hydrate circular ring tail p in [max(0, n_pos - 64), n_pos) -> rawk[p].
-      sq.rawk_bf16.assign(size_t(n_pos) * geom.ihd, 0u);
-      const uint32_t ring_start = n_pos > MK_MHSP_INDEXER_RING_ENTRIES
-          ? (n_pos - uint32_t(MK_MHSP_INDEXER_RING_ENTRIES))
-          : 0u;
-      for (uint32_t p = ring_start; p < n_pos; ++p) {
-        const float* src_r = ml.indexer_ring + size_t(p & 63u) * geom.ihd;
-        uint16_t* dst_r = sq.rawk_bf16.data() + size_t(p) * geom.ihd;
-        for (uint32_t d = 0; d < geom.ihd; ++d) {
-          if (mk_f32_to_bf16_finite(src_r[d], &dst_r[d]) != MK_OK) {
-            set_err(out_err, "non-finite value or BF16 overflow in MHSP indexer ring");
-            return false;
-          }
-        }
-      }
-
-      if (expected_pool > 0) {
-        if (!all_finite(ml.indexer_pooled_keys, size_t(expected_pool) * geom.ihd)) {
-          set_err(out_err, "non-finite value in MHSP pooled indexer keys");
-          return false;
-        }
-        sq.bk_f32.assign(ml.indexer_pooled_keys,
-                         ml.indexer_pooled_keys + size_t(expected_pool) * geom.ihd);
-      }
-      staged_qsa.push_back(std::move(sq));
+      qsa_tasks.push_back(QsaTask{i, lid, expected_pool});
     } else if (ltype == MK_MHSP_LAYER_TYPE_GDN) {
       if (geom.is_attn[lid]) {
         set_err(out_err, "MHSP GDN row targets a QSA attention layer");
@@ -499,21 +587,13 @@ bool hydrate_qwen4_slot(const Qwen4Geometry& geom,
         set_err(out_err, "MHSP GDN layer is missing required conv_state or recurrent state");
         return false;
       }
-      if (!all_finite(ml.gdn_conv_state, gdn_conv_elems) ||
-          !all_finite(ml.gdn_state, gdn_state_elems)) {
-        set_err(out_err, "non-finite value in MHSP GDN conv_state or recurrent state");
-        return false;
-      }
       if (!lv.S || lv.S_bytes < gdn_state_elems * sizeof(float) ||
           !lv.convh || lv.convh_bytes < 2u * gdn_conv_elems * sizeof(float)) {
         set_err(out_err, "target Qwen4 GDN S or convh buffer is null or too small");
         return false;
       }
-      StagedGdn sg;
-      sg.lid = lid;
-      sg.conv_f32.assign(ml.gdn_conv_state, ml.gdn_conv_state + gdn_conv_elems);
-      sg.state_f32.assign(ml.gdn_state, ml.gdn_state + gdn_state_elems);
-      staged_gdn.push_back(std::move(sg));
+      staged_gdn.push_back(StagedGdn{lid, ml.gdn_conv_state, gdn_conv_elems,
+                                     ml.gdn_state, gdn_state_elems});
     } else {
       set_err(out_err, "unsupported MHSP layer_type");
       return false;
@@ -527,8 +607,95 @@ bool hydrate_qwen4_slot(const Qwen4Geometry& geom,
     }
   }
 
-  // Phase 2: Atomic commit into target slot buffers (cannot fail).
-  for (const auto& sq : staged_qsa) {
+  // Parallel direct wire -> target KV staging across QSA layers (zero full-layer FP32 buffers).
+  std::vector<StagedQsa> staged_qsa(qsa_tasks.size());
+  std::vector<std::string> qsa_errs(qsa_tasks.size());
+  std::atomic<bool> qsa_failed{false};
+
+  parallel_for_items(qsa_tasks.size(), [&](size_t idx) {
+    if (qsa_failed.load(std::memory_order_relaxed)) return;
+    const QsaTask& task = qsa_tasks[idx];
+    const mk_mhsp_layer_t& ml = mg.page.layers[task.row_idx];
+    StagedQsa& sq = staged_qsa[idx];
+    std::string local_err;
+    sq.lid = task.lid;
+    sq.n_pool = task.expected_pool;
+
+    bool kv_ok = false;
+    if (slot.kv8) {
+      kv_ok = pack_wire_kv_to_kv8(ml.k_bytes, ml.kv_bytes_len, hdr.kv_type, n_pos, geom.nkv,
+                                  geom.hd, false, sq.k_q8, sq.k_scales, &local_err) &&
+              pack_wire_kv_to_kv8(ml.v_bytes, ml.kv_bytes_len, hdr.kv_type, n_pos, geom.nkv,
+                                  geom.hd, true, sq.v_q8, sq.v_scales, &local_err);
+    } else {
+      kv_ok = pack_wire_kv_to_bf16(ml.k_bytes, ml.kv_bytes_len, hdr.kv_type, n_pos, geom.nkv,
+                                   geom.hd, false, sq.k_bf16, &local_err) &&
+              pack_wire_kv_to_bf16(ml.v_bytes, ml.kv_bytes_len, hdr.kv_type, n_pos, geom.nkv,
+                                   geom.hd, true, sq.v_bf16, &local_err);
+    }
+    if (!kv_ok) {
+      qsa_errs[idx] = std::move(local_err);
+      qsa_failed.store(true, std::memory_order_relaxed);
+      return;
+    }
+
+    // Raw indexer keys: hydrate circular ring tail p in [max(0, n_pos - 64), n_pos) -> rawk[p].
+    sq.rawk_bf16.assign(size_t(n_pos) * geom.ihd, 0u);
+    const uint32_t ring_start = n_pos > MK_MHSP_INDEXER_RING_ENTRIES
+        ? (n_pos - uint32_t(MK_MHSP_INDEXER_RING_ENTRIES))
+        : 0u;
+    for (uint32_t p = ring_start; p < n_pos; ++p) {
+      const float* src_r = ml.indexer_ring + size_t(p & 63u) * geom.ihd;
+      uint16_t* dst_r = sq.rawk_bf16.data() + size_t(p) * geom.ihd;
+      for (uint32_t d = 0; d < geom.ihd; ++d) {
+        if (mk_f32_to_bf16_finite(src_r[d], &dst_r[d]) != MK_OK) {
+          qsa_errs[idx] = "non-finite value or BF16 overflow in MHSP indexer ring";
+          qsa_failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+      }
+    }
+
+    if (task.expected_pool > 0) {
+      const size_t bk_elems = size_t(task.expected_pool) * geom.ihd;
+      if (!all_finite(ml.indexer_pooled_keys, bk_elems)) {
+        qsa_errs[idx] = "non-finite value in MHSP pooled indexer keys";
+        qsa_failed.store(true, std::memory_order_relaxed);
+        return;
+      }
+      sq.bk_f32 = ml.indexer_pooled_keys;
+      sq.bk_elems = bk_elems;
+    }
+  });
+
+  if (qsa_failed.load(std::memory_order_relaxed)) {
+    for (const auto& e : qsa_errs) {
+      if (!e.empty()) {
+        set_err(out_err, e);
+        break;
+      }
+    }
+    return false;
+  }
+
+  // Verify GDN finiteness across layers in parallel before touching target buffers.
+  std::atomic<bool> gdn_failed{false};
+  parallel_for_items(staged_gdn.size(), [&](size_t idx) {
+    if (gdn_failed.load(std::memory_order_relaxed)) return;
+    const StagedGdn& sg = staged_gdn[idx];
+    if (!all_finite(sg.conv_f32, sg.conv_elems) ||
+        !all_finite(sg.state_f32, sg.state_elems)) {
+      gdn_failed.store(true, std::memory_order_relaxed);
+    }
+  });
+  if (gdn_failed.load(std::memory_order_relaxed)) {
+    set_err(out_err, "non-finite value in MHSP GDN conv_state or recurrent state");
+    return false;
+  }
+
+  // Phase 2: Atomic commit into target slot buffers (disjoint layers, cannot fail).
+  parallel_for_items(staged_qsa.size(), [&](size_t idx) {
+    const StagedQsa& sq = staged_qsa[idx];
     const Qwen4LayerView& lv = slot.layers[sq.lid];
     if (slot.kv8) {
       const size_t stride_bytes = size_t(slot.kv_cap) * geom.nkv * geom.hd;
@@ -543,23 +710,25 @@ bool hydrate_qwen4_slot(const Qwen4Geometry& geom,
       std::memcpy(lv.Vc, sq.v_bf16.data(), sq.v_bf16.size() * sizeof(uint16_t));
     }
     std::memcpy(lv.rawk, sq.rawk_bf16.data(), sq.rawk_bf16.size() * sizeof(uint16_t));
-    if (!sq.bk_f32.empty()) {
-      std::memcpy(lv.bk, sq.bk_f32.data(), sq.bk_f32.size() * sizeof(float));
+    if (sq.bk_elems > 0u) {
+      std::memcpy(lv.bk, sq.bk_f32, sq.bk_elems * sizeof(float));
     }
-    const size_t bk_used_bytes = sq.bk_f32.size() * sizeof(float);
+    const size_t bk_used_bytes = sq.bk_elems * sizeof(float);
     if (lv.bk_bytes > bk_used_bytes) {
-      const size_t pad_bytes = std::min<size_t>(lv.bk_bytes - bk_used_bytes, size_t(128u) * geom.ihd * sizeof(float));
+      const size_t pad_bytes = std::min<size_t>(
+          lv.bk_bytes - bk_used_bytes, size_t(128u) * geom.ihd * sizeof(float));
       std::memset(reinterpret_cast<uint8_t*>(lv.bk) + bk_used_bytes, 0, pad_bytes);
     }
-  }
+  });
 
-  for (const auto& sg : staged_gdn) {
+  parallel_for_items(staged_gdn.size(), [&](size_t idx) {
+    const StagedGdn& sg = staged_gdn[idx];
     const Qwen4LayerView& lv = slot.layers[sg.lid];
-    std::memcpy(lv.S, sg.state_f32.data(), sg.state_f32.size() * sizeof(float));
+    std::memcpy(lv.S, sg.state_f32, sg.state_elems * sizeof(float));
     // Write into ping-pong slot 0 (conv_par = 0) and zero slot 1.
-    std::memcpy(lv.convh, sg.conv_f32.data(), sg.conv_f32.size() * sizeof(float));
-    std::memset(lv.convh + sg.conv_f32.size(), 0, sg.conv_f32.size() * sizeof(float));
-  }
+    std::memcpy(lv.convh, sg.conv_f32, sg.conv_elems * sizeof(float));
+    std::memset(lv.convh + sg.conv_elems, 0, sg.conv_elems * sizeof(float));
+  });
 
   // Write PLE conv history into ping-pong slot 0 (ple_par = 0) and zero slot 1.
   std::memcpy(ple_view.plehist, mg.page.ple_conv, ple_elems * sizeof(float));
