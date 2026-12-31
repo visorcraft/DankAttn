@@ -59,7 +59,8 @@ static std::vector<uint8_t> build_opus_packet(uint32_t rid,
                                               uint32_t pos_offset,
                                               const std::vector<uint8_t>& mk_payload,
                                               bool omit_mk_tail = false,
-                                              uint32_t override_mk_len = UINT32_MAX) {
+                                              uint32_t override_mk_len = UINT32_MAX,
+                                              const std::array<uint8_t, 32>* cache_key = nullptr) {
   std::vector<uint8_t> buf;
   push_u32(buf, MAGIC_REQ);
   push_u32(buf, rid);
@@ -80,6 +81,10 @@ static std::vector<uint8_t> build_opus_packet(uint32_t rid,
         override_mk_len == UINT32_MAX ? uint32_t(mk_payload.size()) : override_mk_len;
     push_u32(buf, pos_offset);
     push_u32(buf, plen);
+    if (flags & FLAG_MONGREL_KV_CACHE_KEY) {
+      assert(cache_key != nullptr);
+      buf.insert(buf.end(), cache_key->begin(), cache_key->end());
+    }
     buf.insert(buf.end(), mk_payload.begin(), mk_payload.end());
   }
   return buf;
@@ -87,7 +92,10 @@ static std::vector<uint8_t> build_opus_packet(uint32_t rid,
 
 static void test_opus_proto_mongrel_kv() {
   static_assert(FLAG_MONGREL_KV == 0x10000u);
+  static_assert(FLAG_MONGREL_KV_CACHE_KEY == 0x20000u);
   const std::vector<uint8_t> payload = {'M', 'H', 'S', 'P', 1, 2, 3, 4, 5};
+  std::array<uint8_t, 32> key{};
+  for (size_t i = 0; i < 32u; ++i) key[i] = uint8_t(0xA0u + i);
 
   // Valid OPUS with FLAG_MONGREL_KV followed by OPCX cancel and standard OPUS (reusing Request).
   std::vector<uint8_t> stream = build_opus_packet(7u, FLAG_MONGREL_KV, 0u, payload);
@@ -95,6 +103,17 @@ static void test_opus_proto_mongrel_kv() {
   push_u32(stream, 7u);
   auto std_pkt = build_opus_packet(8u, 0u, 0u, {});
   stream.insert(stream.end(), std_pkt.begin(), std_pkt.end());
+  // Warm key-only cache lookup packet (40-byte tail, payload_len == 0).
+  auto warm_pkt = build_opus_packet(
+      9u, FLAG_MONGREL_KV | FLAG_MONGREL_KV_CACHE_KEY, 0u, {}, false, 0u, &key);
+  stream.insert(stream.end(), warm_pkt.begin(), warm_pkt.end());
+  // Cold cache-populate packet (cache_key + payload).
+  auto cold_pkt = build_opus_packet(
+      10u, FLAG_MONGREL_KV | FLAG_MONGREL_KV_CACHE_KEY, 0u, payload, false, UINT32_MAX, &key);
+  stream.insert(stream.end(), cold_pkt.begin(), cold_pkt.end());
+  // Reusing `req` for another standard packet MUST clear has_cache_key and cache_key.
+  auto std_pkt2 = build_opus_packet(11u, 0u, 0u, {});
+  stream.insert(stream.end(), std_pkt2.begin(), std_pkt2.end());
 
   FILE* f = mem_file(stream);
   Request req;
@@ -102,6 +121,7 @@ static void test_opus_proto_mongrel_kv() {
   assert(read_packet(req, ctrl_rid, {}, f) == PacketKind::Request);
   assert(req.rid == 7u);
   assert((req.flags & FLAG_MONGREL_KV) != 0u);
+  assert(!req.mongrel_kv.has_cache_key);
   assert(req.mongrel_kv.pos_offset == 0u);
   assert(req.mongrel_kv.payload == payload);
 
@@ -112,13 +132,59 @@ static void test_opus_proto_mongrel_kv() {
   assert(read_packet(req, ctrl_rid, {}, f) == PacketKind::Request);
   assert(req.rid == 8u);
   assert((req.flags & FLAG_MONGREL_KV) == 0u);
+  assert(!req.mongrel_kv.has_cache_key);
   assert(req.mongrel_kv.pos_offset == 0u);
   assert(req.mongrel_kv.payload.empty());
+
+  // Key-only warm packet (payload_len == 0 allowed when FLAG_MONGREL_KV_CACHE_KEY is set).
+  assert(read_packet(req, ctrl_rid, {}, f) == PacketKind::Request);
+  assert(req.rid == 9u);
+  assert((req.flags & (FLAG_MONGREL_KV | FLAG_MONGREL_KV_CACHE_KEY)) ==
+         (FLAG_MONGREL_KV | FLAG_MONGREL_KV_CACHE_KEY));
+  assert(req.mongrel_kv.has_cache_key);
+  assert(req.mongrel_kv.cache_key == key);
+  assert(req.mongrel_kv.payload.empty());
+
+  // Cold cache-populate packet (cache_key + payload).
+  assert(read_packet(req, ctrl_rid, {}, f) == PacketKind::Request);
+  assert(req.rid == 10u);
+  assert(req.mongrel_kv.has_cache_key);
+  assert(req.mongrel_kv.cache_key == key);
+  assert(req.mongrel_kv.payload == payload);
+
+  // Subsequent standard packet clears has_cache_key + cache_key + payload.
+  assert(read_packet(req, ctrl_rid, {}, f) == PacketKind::Request);
+  assert(req.rid == 11u);
+  assert(!req.mongrel_kv.has_cache_key);
+  assert(req.mongrel_kv.payload.empty());
+  for (uint8_t b : req.mongrel_kv.cache_key) assert(b == 0u);
   std::fclose(f);
 
-  // Zero-length payload fails closed.
+  // Zero-length payload WITHOUT FLAG_MONGREL_KV_CACHE_KEY fails closed.
   {
     auto bad = build_opus_packet(9u, FLAG_MONGREL_KV, 0u, {}, false, 0u);
+    FILE* bf = mem_file(bad);
+    Request r;
+    uint32_t cr = 0;
+    assert(read_packet(r, cr, {}, bf) == PacketKind::Eof);
+    std::fclose(bf);
+  }
+
+  // FLAG_MONGREL_KV_CACHE_KEY WITHOUT FLAG_MONGREL_KV fails closed.
+  {
+    auto bad = build_opus_packet(12u, FLAG_MONGREL_KV_CACHE_KEY, 0u, {});
+    FILE* bf = mem_file(bad);
+    Request r;
+    uint32_t cr = 0;
+    assert(read_packet(r, cr, {}, bf) == PacketKind::Eof);
+    std::fclose(bf);
+  }
+
+  // Truncated cache key fails closed.
+  {
+    auto bad = build_opus_packet(
+        13u, FLAG_MONGREL_KV | FLAG_MONGREL_KV_CACHE_KEY, 0u, {}, false, 0u, &key);
+    bad.pop_back();
     FILE* bf = mem_file(bad);
     Request r;
     uint32_t cr = 0;
@@ -1006,6 +1072,120 @@ static void test_parallel_multi_qsa_and_direct_kv_parity() {
   }
 }
 
+static void test_hydrated_qwen4_cache() {
+  warmup_mongrelkv();
+  std::array<uint8_t, 32> key1{};
+  std::array<uint8_t, 32> key2{};
+  std::array<uint8_t, 32> key3{};
+  key1.fill(0x1Au);
+  key2.fill(0x2Bu);
+  key3.fill(0x3Cu);
+  const std::string hex1 = hex_key_32(key1);
+  assert(hex1.size() == 64u && hex1.substr(0, 4) == "1a1a");
+
+  // Verify bit-exact cache restore across BF16 & kv8 modes and n_pos=12 / n_pos=72 (ring wrap).
+  for (bool kv8_mode : {false, true}) {
+    auto fx = build_mhsp_fixture(72u, MK_HYBRID_KV_Q8_0, MK_RECURRENT_INT8_G32);
+    HydratedQwen4Cache cache(64ull * 1024ull * 1024ull, 2u);
+    const uint32_t kv_cap = 128u;
+    uint32_t peeked = 0;
+    assert(!cache.peek_cached_n_pos(key1, kv8_mode, fx.geom, &peeked));
+
+    auto slot_miss = MockQwen4Slot::make(fx.geom, kv_cap, kv8_mode, 0xA5u);
+    HydratedQwen4Info info_miss;
+    bool found = true;
+    std::string err;
+    assert(!cache.restore_cached(key1, fx.geom, slot_miss.view(), 0u, 8u, &info_miss, &found, &err));
+    assert(!found);
+    assert(cache.misses() == 1u);
+    assert(slot_miss.all_bytes_equal(0xA5u));
+
+    // Cold populate -> hydrate + insert into cache.
+    auto slot1 = MockQwen4Slot::make(fx.geom, kv_cap, kv8_mode, 0x00u);
+    HydratedQwen4Info info1;
+    assert(cache.hydrate_and_cache(key1, fx.geom, slot1.view(), fx.wire.data(), fx.wire.size(),
+                                   0u, 8u, &info1, &err));
+    assert(cache.entry_count() == 1u);
+    assert(cache.total_bytes() > 0u);
+    assert(cache.peek_cached_n_pos(key1, kv8_mode, fx.geom, &peeked));
+    assert(peeked == 72u);
+
+    // Warm restore into freshly wiped slot2 -> bit-exact match across ALL buffers!
+    auto slot2 = MockQwen4Slot::make(fx.geom, kv_cap, kv8_mode, 0x00u);
+    HydratedQwen4Info info2;
+    assert(cache.restore_cached(key1, fx.geom, slot2.view(), 0u, 8u, &info2, &found, &err));
+    assert(found);
+    assert(cache.hits() == 1u);
+    assert(info2.n_pos == info1.n_pos);
+    assert(info2.tok_hist == info1.tok_hist);
+    assert(info2.populated_qsa == info1.populated_qsa);
+    assert(info2.populated_gdn == info1.populated_gdn);
+    for (uint32_t l = 0; l < fx.geom.nL; ++l) {
+      assert(slot1.Kc_buf[l] == slot2.Kc_buf[l]);
+      assert(slot1.Vc_buf[l] == slot2.Vc_buf[l]);
+      assert(slot1.rawk_buf[l] == slot2.rawk_buf[l]);
+      assert(slot1.bk_buf[l] == slot2.bk_buf[l]);
+      assert(slot1.S_buf[l] == slot2.S_buf[l]);
+      assert(slot1.convh_buf[l] == slot2.convh_buf[l]);
+      assert(slot1.plehist_buf[l] == slot2.plehist_buf[l]);
+    }
+    assert(slot1.h_last_row_buf == slot2.h_last_row_buf);
+
+    // Opposite kv8 layout MUST miss (zero layout cross-contamination).
+    auto slot_wrong_kv8 = MockQwen4Slot::make(fx.geom, kv_cap, !kv8_mode, 0xA5u);
+    assert(!cache.restore_cached(key1, fx.geom, slot_wrong_kv8.view(), 0u, 8u, &info2, &found, &err));
+    assert(!found);
+    assert(slot_wrong_kv8.all_bytes_equal(0xA5u));
+
+    // Different geometry MUST miss.
+    auto g_diff = fx.geom;
+    g_diff.H += 8u;
+    assert(!cache.peek_cached_n_pos(key1, kv8_mode, g_diff, &peeked));
+
+    // Reduced cap (simulating active pool lending loan_limit) STILL hits when fitting,
+    // and fails closed without mutating slot when n_pos + suffix exceeds reduced cap!
+    auto g_lent = fx.geom;
+    g_lent.cap = 100u;
+    assert(cache.peek_cached_n_pos(key1, kv8_mode, g_lent, &peeked));
+    assert(peeked == 72u);
+    auto slot_overflow = MockQwen4Slot::make(g_lent, kv_cap, kv8_mode, 0xA5u);
+    assert(!cache.restore_cached(key1, g_lent, slot_overflow.view(), 0u, 24u, &info2, &found, &err));
+    assert(found);
+    assert(err.find("capacity") != std::string::npos);
+    assert(slot_overflow.all_bytes_equal(0xA5u));
+  }
+
+  // LRU eviction by max_entries (max_entries = 2): insert k1, k2; touch k1; insert k3 -> k2 evicted!
+  {
+    auto fx = build_mhsp_fixture(12u, MK_HYBRID_KV_F16, MK_RECURRENT_INT8_G32);
+    HydratedQwen4Cache cache(64ull * 1024ull * 1024ull, 2u);
+    auto slot = MockQwen4Slot::make(fx.geom, 64u, false, 0x00u);
+    std::string err;
+    assert(cache.hydrate_and_cache(key1, fx.geom, slot.view(), fx.wire.data(), fx.wire.size(), 0u, 4u, nullptr, &err));
+    assert(cache.hydrate_and_cache(key2, fx.geom, slot.view(), fx.wire.data(), fx.wire.size(), 0u, 4u, nullptr, &err));
+    assert(cache.entry_count() == 2u);
+    bool found = false;
+    assert(cache.restore_cached(key1, fx.geom, slot.view(), 0u, 4u, nullptr, &found, &err) && found);
+    assert(cache.hydrate_and_cache(key3, fx.geom, slot.view(), fx.wire.data(), fx.wire.size(), 0u, 4u, nullptr, &err));
+    assert(cache.entry_count() == 2u);
+    uint32_t pn = 0;
+    assert(cache.peek_cached_n_pos(key1, false, fx.geom, &pn));
+    assert(!cache.peek_cached_n_pos(key2, false, fx.geom, &pn));
+    assert(cache.peek_cached_n_pos(key3, false, fx.geom, &pn));
+
+    // Byte-bounded eviction: size budget allowing only 1 entry evicts oldest on 2nd insert.
+    const size_t one_entry_bytes = cache.total_bytes() / 2u;
+    HydratedQwen4Cache byte_cache(one_entry_bytes + 64u, 8u);
+    assert(byte_cache.hydrate_and_cache(key1, fx.geom, slot.view(), fx.wire.data(), fx.wire.size(), 0u, 4u, nullptr, &err));
+    assert(byte_cache.entry_count() == 1u);
+    assert(byte_cache.hydrate_and_cache(key2, fx.geom, slot.view(), fx.wire.data(), fx.wire.size(), 0u, 4u, nullptr, &err));
+    assert(byte_cache.entry_count() == 1u);
+    assert(byte_cache.total_bytes() <= one_entry_bytes + 64u);
+    assert(!byte_cache.peek_cached_n_pos(key1, false, fx.geom, &pn));
+    assert(byte_cache.peek_cached_n_pos(key2, false, fx.geom, &pn));
+  }
+}
+
 #endif  // DANKATTN_HAS_MONGRELKV
 
 }  // namespace
@@ -1029,6 +1209,7 @@ int main() {
   }
   test_atomic_two_phase_failure_zero_mutation();
   test_parallel_multi_qsa_and_direct_kv_parity();
+  test_hydrated_qwen4_cache();
   test_official_conformance_and_posix_confinement();
 
   // Verify vperm_inv(vperm(d)) == d AND full extract_qwen4_slot -> hydrate_qwen4_slot round-trip
@@ -1089,6 +1270,10 @@ int main() {
   std::printf("test_mongrelkv (DANKATTN_HAS_MONGRELKV=1): ALL PASS\n");
 #else
   assert(!compiled_in());
+  warmup_mongrelkv();
+  std::array<uint8_t, 32> stub_key{};
+  stub_key.fill(0x5Au);
+  assert(hex_key_32(stub_key).size() == 64u);
   const uint8_t dummy[16] = {'M', 'H', 'S', 'P'};
   uint32_t pn = 0;
   std::string err;
@@ -1097,6 +1282,12 @@ int main() {
   Qwen4Geometry g;
   Qwen4SlotView v;
   assert(!hydrate_qwen4_slot(g, v, dummy, sizeof(dummy), 0u, 1u, nullptr, &err));
+  assert(err.find("not compiled") != std::string::npos);
+  HydratedQwen4Cache stub_cache;
+  bool found = true;
+  assert(!stub_cache.restore_cached(stub_key, g, v, 0u, 1u, nullptr, &found, &err));
+  assert(!found && err.find("not compiled") != std::string::npos);
+  assert(!stub_cache.hydrate_and_cache(stub_key, g, v, dummy, sizeof(dummy), 0u, 1u, nullptr, &err));
   assert(err.find("not compiled") != std::string::npos);
   std::printf("test_mongrelkv (DANKATTN_HAS_MONGRELKV=0 stub): ALL PASS\n");
 #endif

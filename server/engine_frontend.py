@@ -452,6 +452,8 @@ def read_exact(f, n):
 FLAG_THOUSAND_MINDS = 0x4000
 FLAG_LORA_ID = 0x8000
 FLAG_MONGREL_KV = 0x10000
+FLAG_MONGREL_KV_CACHE_KEY = 0x20000
+MK_CACHE_MISS_PREFIX = "MK_CACHE_MISS:"
 OPBM = 0x4D42504F
 RESP_TREE_FRONTIER = 0xFFFFFFF6
 RESP_TREE_LEAF = 0xFFFFFFF5
@@ -615,6 +617,11 @@ class EngineProc:
     CRASH_WINDOW_S = 300
     CRASH_MAX = max(1, int(os.environ.get("DANKATTN_CRASH_MAX", "3")))
     RESUME_MAX = max(0, int(os.environ.get("DANKATTN_RESUME", "1")))
+    _MK_CACHED_KEYS_MAX = 64
+    # Guarded by streams_lock; allocated lazily so EngineProc.__new__ stubs work unchanged.
+    _mk_cached_keys = None
+    _mk_pending_cache_keys = None
+    _mk_retry_payloads = None
 
     def __init__(self, cmd, env=None, default_stops=(), think_end=0, think_force=(), idle_unload_s=0):
         self.cmd = list(cmd)
@@ -632,6 +639,9 @@ class EngineProc:
         self.last_active = time.monotonic()
         self.streams = {}
         self._burst_stats = {}
+        self._mk_cached_keys = collections.OrderedDict()
+        self._mk_pending_cache_keys = {}
+        self._mk_retry_payloads = {}
         self.reqs = {}        # rid -> resumable request record (guarded by streams_lock)
         self.pending = []     # rids waiting for the restarted engine (guarded by streams_lock)
         self.rids = itertools.count(1)
@@ -771,7 +781,30 @@ class EngineProc:
                     (n,) = struct.unpack("<I", read_exact(out, 4))
                     self._burst_stats.pop(rid, None)
                     timings.pop(rid, None)
-                    item = {"error": read_exact(out, n).decode("utf-8", "replace")}
+                    err_msg = read_exact(out, n).decode("utf-8", "replace")
+                    if err_msg.startswith(MK_CACHE_MISS_PREFIX):
+                        retry_info = None
+                        with self.streams_lock:
+                            if self._mk_retry_payloads:
+                                retry_info = self._mk_retry_payloads.pop(rid, None)
+                            if retry_info is not None and rid in self.streams:
+                                retry_builder, cache_key = retry_info
+                                if self._mk_cached_keys is not None:
+                                    self._mk_cached_keys.pop(cache_key, None)
+                                if self._mk_pending_cache_keys is None:
+                                    self._mk_pending_cache_keys = {}
+                                self._mk_pending_cache_keys[rid] = cache_key
+                            else:
+                                retry_info = None
+                        if retry_info is not None:
+                            retry_builder, _ = retry_info
+                            threading.Thread(
+                                target=self._send_mk_retry,
+                                args=(proc, rid, retry_builder),
+                                daemon=True,
+                            ).start()
+                            continue
+                    item = {"error": err_msg}
                 elif w in (RESP_TREE_FRONTIER, RESP_TREE_LEAF, RESP_TREE_STATS):
                     (n,) = struct.unpack("<I", read_exact(out, 4))
                     payload = read_exact(out, n)
@@ -803,8 +836,21 @@ class EngineProc:
                 else:
                     item = w
                 with self.streams_lock:
+                    if self._mk_pending_cache_keys and (isinstance(item, int) or w == 0xFFFFFFFF):
+                        mk_key = self._mk_pending_cache_keys.pop(rid, None)
+                        if mk_key is not None:
+                            if self._mk_cached_keys is None:
+                                self._mk_cached_keys = collections.OrderedDict()
+                            self._mk_cached_keys[mk_key] = None
+                            self._mk_cached_keys.move_to_end(mk_key)
+                            while len(self._mk_cached_keys) > self._MK_CACHED_KEYS_MAX:
+                                self._mk_cached_keys.popitem(last=False)
                     if final:
                         self._release_foreground_locked(rid)
+                        if self._mk_retry_payloads:
+                            self._mk_retry_payloads.pop(rid, None)
+                        if self._mk_pending_cache_keys:
+                            self._mk_pending_cache_keys.pop(rid, None)
                     cb = self.streams.pop(rid, None) if final else self.streams.get(rid)
                     rec = self.reqs.pop(rid, None) if final else self.reqs.get(rid)
                     if rec is not None and isinstance(item, int):
@@ -841,6 +887,10 @@ class EngineProc:
                     self._release_foreground_locked(rid)
                     del self.streams[rid]
                     self.reqs.pop(rid, None)
+                    if self._mk_retry_payloads:
+                        self._mk_retry_payloads.pop(rid, None)
+                    if self._mk_pending_cache_keys:
+                        self._mk_pending_cache_keys.pop(rid, None)
         if held:
             print(f"dankattn: engine exited with {len(held)} request(s) in flight; holding them to resume "
                   f"after the restart (rids {held})", file=sys.stderr, flush=True)
@@ -954,6 +1004,13 @@ class EngineProc:
             with self.state_cv:
                 self.state.update(state="starting", since=time.time())
                 self.state_cv.notify_all()
+            with self.streams_lock:
+                if self._mk_cached_keys is not None:
+                    self._mk_cached_keys.clear()
+                if self._mk_pending_cache_keys is not None:
+                    self._mk_pending_cache_keys.clear()
+                if self._mk_retry_payloads is not None:
+                    self._mk_retry_payloads.clear()
             self.engine = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.env)
             self.state["pid"] = self.engine.pid
             self._demux(self.engine)
@@ -992,11 +1049,50 @@ class EngineProc:
                 cb.reject()
             raise
 
+    @staticmethod
+    def _normalize_mk_cache_key(key):
+        if key is None:
+            return None, None
+        if not isinstance(key, str) or len(key) != 64:
+            raise ValueError("mongrel_kv_key must be a 64-character lowercase hex SHA-256")
+        raw = bytes.fromhex(key)
+        if len(raw) != 32:
+            raise ValueError("mongrel_kv_key must decode to 32 bytes")
+        return key.lower(), raw
+
+    def _send_mk_retry(self, proc, rid, retry_builder):
+        cb = None
+        err = None
+        try:
+            pkt = retry_builder()
+            with self.write_lock:
+                if self.engine is not proc:
+                    raise OSError("engine restarted")
+                with self.streams_lock:
+                    pending = self._mk_pending_cache_keys
+                    if rid not in self.streams or not pending or rid not in pending:
+                        cb = self.streams.pop(rid, None)
+                        self._release_foreground_locked(rid)
+                        err = "cancelled"
+                if err is None:
+                    proc.stdin.write(pkt)
+                    proc.stdin.flush()
+                    return
+        except Exception:
+            with self.streams_lock:
+                self._release_foreground_locked(rid)
+                if self._mk_pending_cache_keys:
+                    self._mk_pending_cache_keys.pop(rid, None)
+                cb = self.streams.pop(rid, None)
+            err = "engine exited"
+        if cb is not None and err is not None:
+            cb({"error": err})
+
     def _submit(self, ids, max_new, spec, temp, top_p, top_k, seed, cb,
                group=None, think_budget=0, strict=False, min_p=None, extra_stops=(),
                vision_imgs=None, fpr_suffixes=None, constrained=False, top_logprobs=None,
                penalties=None, prediction=None, prediction_workset=False,
-               minds=None, lora_id=None, mongrel_kv=None, *, foreground=True):
+               minds=None, lora_id=None, mongrel_kv=None, mongrel_kv_key=None, *, foreground=True):
         self.ensure_awake()
         rid = next(self.rids)
         stops = list(self.default_stops)
@@ -1008,8 +1104,22 @@ class EngineProc:
             fp, pp, rp, lb = penalties
             has_pen = (fp != 0.0) or (pp != 0.0) or (rp != 1.0) or bool(lb)
         pred_arg = list(prediction) if prediction else None
+        mk_pair = None
+        mk_key_hex = None
         if mongrel_kv is not None:
             spec = False
+            if len(mongrel_kv) == 3:
+                pos_off, wire_bytes, tuple_key = mongrel_kv
+                mk_pair = (pos_off, wire_bytes)
+                if mongrel_kv_key is None:
+                    mongrel_kv_key = tuple_key
+            else:
+                mk_pair = mongrel_kv
+            mk_key_hex, _ = self._normalize_mk_cache_key(mongrel_kv_key)
+        mk_warm = False
+        if mk_key_hex is not None:
+            with self.streams_lock:
+                mk_warm = bool(self._mk_cached_keys and mk_key_hex in self._mk_cached_keys)
         flags_base = (
             (1 if spec else 0)
             | (2 if group else 0)
@@ -1022,21 +1132,42 @@ class EngineProc:
             | (512 if pred_arg else 0)
             | (1024 if (pred_arg and prediction_workset) else 0)
             | (FLAG_LORA_ID if lora_id is not None else 0)
-            | (FLAG_MONGREL_KV if mongrel_kv is not None else 0)
+            | (FLAG_MONGREL_KV if mk_pair is not None else 0)
+            | (FLAG_MONGREL_KV_CACHE_KEY if mk_key_hex is not None else 0)
         )
         pen_arg = penalties if has_pen else None
+        mk_retry_builder = None
         if minds is not None:
             req = pack_minds_request(rid, ids, max_new=max_new, stops=stops, temp=temp, top_p=top_p,
                                      top_k=top_k, min_p=min_p, **minds)
         else:
-            req = self._pack(rid, ids, max_new, flags_base | (4 if think_budget else 0), stops, temp, top_p, top_k, seed,
-                             group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, pen_arg, pred_arg,
-                             lora_id=lora_id, mongrel_kv=mongrel_kv)
+            pack_flags = flags_base | (4 if think_budget else 0)
+            if mk_key_hex is not None and mk_warm:
+                req = self._pack(
+                    rid, ids, max_new, pack_flags, stops, temp, top_p, top_k, seed,
+                    group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, pen_arg, pred_arg,
+                    lora_id=lora_id, mongrel_kv=mk_pair, mongrel_kv_key=mk_key_hex,
+                    mongrel_kv_send_payload=False,
+                )
+                retry_ids = list(ids)
+                mk_retry_builder = lambda: self._pack(
+                    rid, retry_ids, max_new, pack_flags, stops, temp, top_p, top_k, seed,
+                    group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, pen_arg, pred_arg,
+                    lora_id=lora_id, mongrel_kv=mk_pair, mongrel_kv_key=mk_key_hex,
+                    mongrel_kv_send_payload=True,
+                )
+            else:
+                req = self._pack(
+                    rid, ids, max_new, pack_flags, stops, temp, top_p, top_k, seed,
+                    group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, pen_arg, pred_arg,
+                    lora_id=lora_id, mongrel_kv=mk_pair, mongrel_kv_key=mk_key_hex,
+                    mongrel_kv_send_payload=True,
+                )
         with self.streams_lock:
             if (
                 self.RESUME_MAX
                 and minds is None
-                and mongrel_kv is None
+                and mk_pair is None
                 and not group
                 and not constrained
                 and not has_pen
@@ -1049,6 +1180,15 @@ class EngineProc:
                     thinking=bool(think_budget), nthink=0, resumes=0, cancelled=False, t0=time.monotonic(),
                 )
             self.streams[rid] = cb
+            if mk_key_hex is not None:
+                if mk_retry_builder is not None:
+                    if self._mk_retry_payloads is None:
+                        self._mk_retry_payloads = {}
+                    self._mk_retry_payloads[rid] = (mk_retry_builder, mk_key_hex)
+                else:
+                    if self._mk_pending_cache_keys is None:
+                        self._mk_pending_cache_keys = {}
+                    self._mk_pending_cache_keys[rid] = mk_key_hex
             if foreground and minds is None:
                 if self._foreground_rids is None:
                     self._foreground_rids = set()
@@ -1063,6 +1203,10 @@ class EngineProc:
                 self._release_foreground_locked(rid)
                 self.streams.pop(rid, None)
                 self.reqs.pop(rid, None)
+                if self._mk_retry_payloads:
+                    self._mk_retry_payloads.pop(rid, None)
+                if self._mk_pending_cache_keys:
+                    self._mk_pending_cache_keys.pop(rid, None)
             if isinstance(exc, (OSError, ValueError)):
                 raise Unavailable("engine exited")
             raise
@@ -1191,7 +1335,7 @@ class EngineProc:
 
     def _pack(self, rid, ids, max_new, flags, stops, temp, top_p, top_k, seed,
               group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, penalties=None, prediction=None,
-              lora_id=None, mongrel_kv=None):
+              lora_id=None, mongrel_kv=None, mongrel_kv_key=None, mongrel_kv_send_payload=True):
         """Encode one OPUS request record."""
         req = _opus_base(rid, ids, max_new, flags, stops, temp, top_p, top_k, seed)
         if group:
@@ -1223,8 +1367,20 @@ class EngineProc:
         if lora_id is not None:
             req += struct.pack("<I", int(lora_id))
         if mongrel_kv is not None:
-            pos_offset, wire_bytes = mongrel_kv
-            req += struct.pack("<II", int(pos_offset), len(wire_bytes)) + bytes(wire_bytes)
+            if len(mongrel_kv) == 3:
+                pos_offset, wire_bytes, tuple_key = mongrel_kv
+                if mongrel_kv_key is None:
+                    mongrel_kv_key = tuple_key
+            else:
+                pos_offset, wire_bytes = mongrel_kv
+            if flags & FLAG_MONGREL_KV_CACHE_KEY:
+                _, key_raw = self._normalize_mk_cache_key(mongrel_kv_key)
+                if key_raw is None:
+                    raise ValueError("FLAG_MONGREL_KV_CACHE_KEY requires a 32-byte mongrel_kv_key")
+                payload = bytes(wire_bytes) if mongrel_kv_send_payload else b""
+                req += struct.pack("<II", int(pos_offset), len(payload)) + key_raw + payload
+            else:
+                req += struct.pack("<II", int(pos_offset), len(wire_bytes)) + bytes(wire_bytes)
         return req
 
     def send_mask(self, rid, allowed_ids):
@@ -1288,6 +1444,10 @@ class EngineProc:
             self._release_foreground_locked(rid)
             cb = self.streams.pop(rid, None)
             self.reqs.pop(rid, None)
+            if self._mk_retry_payloads:
+                self._mk_retry_payloads.pop(rid, None)
+            if self._mk_pending_cache_keys:
+                self._mk_pending_cache_keys.pop(rid, None)
         if cb is not None:
             self._send_cancel(rid)
             cb({"error": "constrained decoding failed"})
@@ -1311,6 +1471,10 @@ class EngineProc:
             rec = self.reqs.get(rid)
             if rec is not None:
                 rec["cancelled"] = True
+            if self._mk_retry_payloads:
+                self._mk_retry_payloads.pop(rid, None)
+            if self._mk_pending_cache_keys:
+                self._mk_pending_cache_keys.pop(rid, None)
             self._release_foreground_locked(rid)
             if rid in self.pending:
                 # held for resume: nothing in the engine to cancel; end the request here
@@ -2100,6 +2264,7 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
         echo_prefix = (prompt_text if prompt_text is not None else tok.decode(ids, skip_special_tokens=False)) if echo else ""
 
         mk_arg = None
+        mk_key = None
         from mongrel_kv_bridge import (
             MongrelKVRequestError,
             has_mongrel_kv_fields,
@@ -2125,6 +2290,7 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
                 return bad_request(str(exc))
             if prepared_mk is not None:
                 mk_arg = (prepared_mk.pos_offset, prepared_mk.wire_bytes)
+                mk_key = prepared_mk.page_sha256
 
         try:
             await asyncio.to_thread(eng.ensure_awake)
@@ -2139,6 +2305,8 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
         adapter = {"lora_id": slot} if slot is not None else {}
         if mk_arg is not None:
             adapter["mongrel_kv"] = mk_arg
+            if mk_key is not None:
+                adapter["mongrel_kv_key"] = mk_key
         rid, created = "cmpl-" + uuid.uuid4().hex[:16], int(time.time())
         loop = asyncio.get_running_loop()
 

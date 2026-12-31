@@ -700,7 +700,8 @@ async def _linear_chat(request, body, p):
                                          group=grp, think_budget=budget, strict=strict,
                                          min_p=min_p, extra_stops=extra_stops, constrained=cdrv is not None, top_logprobs=top_lp, penalties=penalties,
                                          vision_imgs=vision_imgs, prediction=pred_ids, prediction_workset=pred_ws,
-                                         mongrel_kv=(prepared_mk.pos_offset, prepared_mk.wire_bytes) if prepared_mk is not None else None)
+                                         mongrel_kv=(prepared_mk.pos_offset, prepared_mk.wire_bytes) if prepared_mk is not None else None,
+                                         mongrel_kv_key=prepared_mk.page_sha256 if prepared_mk is not None else None)
             if cdrv is not None:
                 cdrvs.append(cdrv)
                 cdrv.start(eid)

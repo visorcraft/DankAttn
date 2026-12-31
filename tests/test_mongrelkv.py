@@ -711,6 +711,7 @@ class TestDankAttnMongrelKV(unittest.TestCase):
                 pos_off, wire = call["mongrel_kv"]
                 self.assertEqual(pos_off, 0)
                 self.assertEqual(wire, mhsp_v2)
+                self.assertEqual(call.get("mongrel_kv_key"), compute_sha256_hex(mhsp_v2))
                 # Template did NOT enter <think> (token id 3)!
                 self.assertNotIn(3, call["ids"])
 
@@ -730,6 +731,7 @@ class TestDankAttnMongrelKV(unittest.TestCase):
                 call = fake_eng.calls[-1]
                 self.assertFalse(call["spec"])
                 self.assertEqual(call["mongrel_kv"], (0, mhsp_v1))
+                self.assertEqual(call.get("mongrel_kv_key"), compute_sha256_hex(mhsp_v1))
 
             # 5. Valid signed MHSP v2 on Anthropic /v1/messages (string & text-block system)
             for sys_field in (sys_prompt, [{"type": "text", "text": sys_prompt}]):
@@ -1677,6 +1679,367 @@ class TestDankAttnMongrelKV(unittest.TestCase):
                         page_store=store,
                         tenant_header="tenant-fast",
                     )
+
+    def test_wave3_zero_double_decode_temporal_window_and_engine_cache(self) -> None:
+        """Wave 3 regressions: I3 temporal windows, I5 non-blanket drain, I6 zero double decode + digest cache, I7 key-only OPUS + retry."""
+        import threading
+        import time
+
+        blob = _build_qwen4_mhsp_blob(n_pos=8, quant=HybridRecurrentQuant.INT8_G32)
+        blob_sha = compute_sha256_hex(blob)
+        blob_crc = compute_crc32(blob)
+        raw_doc = b"wave3 dankattn canonical source"
+        hmac_key = b"wave3-dankattn-hmac-key"
+        now_ts = int(time.time())
+
+        pack_cfg = {
+            "num_experts": 16,
+            "ple_layer_ids": [1],
+            "_pack_ple_ngram": 3,
+            "hidden_size": 16,
+            "num_hidden_layers": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": 1024,
+            "hc_count": 2,
+            "indexer_head_dim": 16,
+            "indexer_compress_ratio": 4,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 8,
+            "linear_value_head_dim": 8,
+            "linear_conv_kernel_dim": 4,
+            "layer_types": ["linear_attention", "full_attention"],
+        }
+
+        def _write_signed_page(
+            d: Path, stem: str, data: bytes, vf: int, vt: int
+        ) -> None:
+            (d / f"{stem}.mhsp").write_bytes(data)
+            (d / f"{stem}.raw").write_bytes(raw_doc)
+            man: dict[str, Any] = {
+                "memory_id": 1,
+                "revision_id": 1,
+                "parent_id": None,
+                "lineage_id": 1,
+                "principal_scope": [0, 0],
+                "policy_generation": 0,
+                "transaction_generation": 0,
+                "valid_from_ts": vf,
+                "valid_to_ts": vt,
+                "content_hash": compute_sha256_hex(raw_doc),
+                "source_byte_ranges": [],
+                "tokenizer_fingerprint": "tok",
+                "token_ids": [],
+                "byte_token_map": [],
+                "embedder_fingerprint": "emb",
+                "representation_kind": "qwen4_hybrid_state",
+                "model_fingerprint": "mod",
+                "adapter_fingerprint": None,
+                "layer_set": [0, 1],
+                "shape": [1],
+                "dtype": "bf16",
+                "quantization": "int8_g32",
+                "position_contract": "pure_nope",
+                "payload_reference": f"{stem}.mhsp",
+                "checksum": compute_combined_page_checksum(raw_doc, data),
+                "enable_thinking": False,
+            }
+            man["manifest_hmac_hex"] = sign_manifest_hmac(man, hmac_key)
+            (d / f"{stem}.manifest.json").write_text(
+                json.dumps(man), encoding="utf-8"
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            page_dir = Path(td)
+            _write_signed_page(page_dir, "active_win", blob, now_ts - 300, now_ts + 300)
+            _write_signed_page(page_dir, "expired_win", blob, 100, 200)
+            _write_signed_page(page_dir, "future_win", blob, now_ts + 3600, now_ts + 7200)
+            (page_dir / "manifestless.mhsp").write_bytes(blob)
+
+            policy = mk_bridge.MongrelKVServerPolicy(
+                allowed_dir=str(page_dir),
+                hmac_key=hmac_key,
+                supported_arch="qwen4",
+                pack_config=pack_cfg,
+                cap=128,
+            )
+            policy_no_hmac = mk_bridge.MongrelKVServerPolicy(
+                allowed_dir=str(page_dir),
+                hmac_key=None,
+                supported_arch="qwen4",
+                pack_config=pack_cfg,
+                cap=128,
+            )
+            meta_cache = mk_bridge.MongrelKVMetadataCache(immutable_page_cache=False)
+
+            # I6: Zero Python-side 30L CPU FP32 GDN decode during BOTH resident register & disk load!
+            real_parse_meta = mk_bridge.parse_mongrelkv_page_metadata
+            with (
+                patch.object(
+                    canonical_mk,
+                    "dequantize_recurrent_state",
+                    side_effect=AssertionError("Python MUST NOT decode GDN FP32 recurrent tensors"),
+                ),
+                patch.object(
+                    mk_bridge,
+                    "parse_mongrelkv_page",
+                    side_effect=AssertionError("Python MUST use parse_mongrelkv_page_metadata (decode_tensors=False)"),
+                ),
+                patch.object(
+                    mk_bridge,
+                    "parse_mongrelkv_page_metadata",
+                    wraps=real_parse_meta,
+                ) as spy_meta,
+            ):
+                store = mk_bridge.MongrelKVPageStore()
+                reg_entry = store.register(blob, policy=policy_no_hmac, tenant_id="t1")
+                self.assertEqual(reg_entry.n_pos, 8)
+                self.assertEqual(spy_meta.call_count, 1)
+
+                # Cold disk load parses metadata once & populates digest cache.
+                p1 = mk_bridge.prepare_mongrel_kv_request(
+                    {"mongrel_kv": {"page": "active_win.mhsp", "expected_crc32": blob_crc}},
+                    policy,
+                    model_key="qwen4",
+                    num_prompt_tokens=4,
+                    is_chat=True,
+                    metadata_cache=meta_cache,
+                )
+                assert p1 is not None
+                self.assertEqual(p1.page_sha256, blob_sha)
+                self.assertEqual(spy_meta.call_count, 2)
+                self.assertEqual(meta_cache.digest_misses, 1)
+                self.assertEqual(meta_cache.digest_hits, 0)
+
+                # Warm disk load hits TOCTOU-safe digest cache without re-parsing metadata!
+                p2 = mk_bridge.prepare_mongrel_kv_request(
+                    {"mongrel_kv": {"page": "active_win.mhsp", "expected_sha256": blob_sha}},
+                    policy,
+                    model_key="qwen4",
+                    num_prompt_tokens=4,
+                    is_chat=True,
+                    metadata_cache=meta_cache,
+                )
+                assert p2 is not None
+                self.assertEqual(spy_meta.call_count, 2)
+                self.assertEqual(meta_cache.digest_hits, 1)
+
+                # I3: Temporal window [valid_from_ts, valid_to_ts] enforced EVEN ON digest cache hits!
+                with self.assertRaises(mk_bridge.MongrelKVRequestError):
+                    mk_bridge.prepare_mongrel_kv_request(
+                        {"mongrel_kv": {"page": "active_win.mhsp"}},
+                        policy,
+                        model_key="qwen4",
+                        num_prompt_tokens=4,
+                        is_chat=True,
+                        current_unix_ts=now_ts - 600,
+                        metadata_cache=meta_cache,
+                    )
+                with self.assertRaises(mk_bridge.MongrelKVRequestError):
+                    mk_bridge.prepare_mongrel_kv_request(
+                        {"mongrel_kv": {"page": "active_win.mhsp"}},
+                        policy,
+                        model_key="qwen4",
+                        num_prompt_tokens=4,
+                        is_chat=True,
+                        current_unix_ts=now_ts + 600,
+                        metadata_cache=meta_cache,
+                    )
+                # Expired & future manifests fail closed AUTOMATICALLY even when current_unix_ts is omitted!
+                for bad_page in ("expired_win.mhsp", "future_win.mhsp"):
+                    with self.assertRaises(mk_bridge.MongrelKVRequestError):
+                        mk_bridge.prepare_mongrel_kv_request(
+                            {"mongrel_kv": {"page": bad_page}},
+                            policy,
+                            model_key="qwen4",
+                            num_prompt_tokens=4,
+                            is_chat=True,
+                            metadata_cache=meta_cache,
+                        )
+                # Explicit current_unix_ts on a manifestless page fails closed!
+                with self.assertRaises(mk_bridge.MongrelKVRequestError):
+                    mk_bridge.prepare_mongrel_kv_request(
+                        {"mongrel_kv": {"page": "manifestless.mhsp"}},
+                        policy_no_hmac,
+                        model_key="qwen4",
+                        num_prompt_tokens=4,
+                        is_chat=True,
+                        current_unix_ts=now_ts,
+                        metadata_cache=meta_cache,
+                    )
+
+                # TOCTOU-safe default (immutable_page_cache=False) IMMEDIATELY catches on-disk tampering!
+                tampered = bytearray(blob)
+                tampered[-1] ^= 0xFF
+                (page_dir / "active_win.mhsp").write_bytes(bytes(tampered))
+                with self.assertRaises(mk_bridge.MongrelKVRequestError):
+                    mk_bridge.prepare_mongrel_kv_request(
+                        {"mongrel_kv": {"page": "active_win.mhsp"}},
+                        policy,
+                        model_key="qwen4",
+                        num_prompt_tokens=4,
+                        is_chat=True,
+                        metadata_cache=meta_cache,
+                    )
+                (page_dir / "active_win.mhsp").write_bytes(blob)
+
+                # Opt-in immutable_page_cache=True skips disk reads on repeat hits while still checking pins & time!
+                imm_cache = mk_bridge.MongrelKVMetadataCache(immutable_page_cache=True)
+                mk_bridge.prepare_mongrel_kv_request(
+                    {"mongrel_kv": {"page": "active_win.mhsp"}},
+                    policy,
+                    model_key="qwen4",
+                    num_prompt_tokens=4,
+                    is_chat=True,
+                    metadata_cache=imm_cache,
+                )
+                mk_bridge.prepare_mongrel_kv_request(
+                    {"mongrel_kv": {"page": "active_win.mhsp", "expected_crc32": blob_crc}},
+                    policy,
+                    model_key="qwen4",
+                    num_prompt_tokens=4,
+                    is_chat=True,
+                    metadata_cache=imm_cache,
+                )
+                self.assertEqual(imm_cache.path_hits, 1)
+                with self.assertRaises(mk_bridge.MongrelKVRequestError):
+                    mk_bridge.prepare_mongrel_kv_request(
+                        {"mongrel_kv": {"page": "active_win.mhsp", "expected_crc32": blob_crc ^ 1}},
+                        policy,
+                        model_key="qwen4",
+                        num_prompt_tokens=4,
+                        is_chat=True,
+                        metadata_cache=imm_cache,
+                    )
+
+        # I7: EngineProc FLAG_MONGREL_KV_CACHE_KEY 40B warm framing + transparent MK_CACHE_MISS one-shot retry!
+        with patch.object(ef.EngineProc, "_supervise", return_value=None):
+            proc = ef.EngineProc(["/bin/false"], default_stops=[1, 2])
+        wire = b"MHSP_CACHE_TEST_" + b"X" * 256
+        key_hex = hashlib.sha256(wire).hexdigest()
+        key_raw = bytes.fromhex(key_hex)
+
+        r_out, w_out = os.pipe()
+        stdout_r = os.fdopen(r_out, "rb", buffering=0)
+        stdout_w = os.fdopen(w_out, "wb", buffering=0)
+        written_pkts: list[bytes] = []
+        write_ev = threading.Event()
+
+        class _FakeStdin:
+            def write(self, b: bytes) -> None:
+                written_pkts.append(bytes(b))
+                write_ev.set()
+
+            def flush(self) -> None:
+                return None
+
+        fake_p = type("P", (), {"stdin": _FakeStdin(), "stdout": stdout_r, "pid": 12345, "poll": lambda _s: None})()
+        proc.engine = fake_p
+        proc.state["state"] = "up"
+        demux_t = threading.Thread(target=proc._demux, args=(fake_p,), daemon=True)
+        demux_t.start()
+
+        def _send_tok(rid_v: int, tok_v: int) -> None:
+            stdout_w.write(struct.pack("<II", rid_v, tok_v))
+            stdout_w.flush()
+
+        def _send_end(rid_v: int) -> None:
+            stdout_w.write(struct.pack("<II6I2f", rid_v, 0xFFFFFFFF, 0, 2, 1, 0, 0, 0, 1.0, 2.0))
+            stdout_w.flush()
+
+        def _send_err(rid_v: int, msg: str) -> None:
+            b = msg.encode("utf-8")
+            stdout_w.write(struct.pack("<III", rid_v, 0xFFFFFFFE, len(b)) + b)
+            stdout_w.flush()
+
+        def _parse_mk_tail(pkt: bytes) -> tuple[int, int, int, bytes, bytes]:
+            _, rid_v, n_ids = struct.unpack_from("<III", pkt, 0)
+            off = 12 + 4 * n_ids
+            _, flg, n_st = struct.unpack_from("<III", pkt, off)
+            off += 12 + 4 * n_st + 20
+            pos_off, plen = struct.unpack_from("<II", pkt, off)
+            k_bytes = pkt[off + 8 : off + 40]
+            payload = pkt[off + 40 :]
+            return rid_v, flg, pos_off, k_bytes, payload
+
+        try:
+            # 1) Cold request sends full wire payload with FLAG_MONGREL_KV | FLAG_MONGREL_KV_CACHE_KEY.
+            ev1 = threading.Event()
+            got1: list[Any] = []
+            with patch.object(proc, "ensure_awake", return_value=None):
+                rid1 = proc._submit(
+                    [10, 11], 8, False, 0.0, 1.0, 0, 1,
+                    lambda x: (got1.append(x), ev1.set() if isinstance(x, dict) else None),
+                    mongrel_kv=(0, wire), mongrel_kv_key=key_hex,
+                )
+            _, flg1, pos1, kb1, pl1 = _parse_mk_tail(written_pkts[-1])
+            self.assertEqual(flg1, ef.FLAG_MONGREL_KV | ef.FLAG_MONGREL_KV_CACHE_KEY)
+            self.assertEqual(pos1, 0)
+            self.assertEqual(kb1, key_raw)
+            self.assertEqual(pl1, wire)
+            _send_tok(rid1, 12)
+            _send_end(rid1)
+            self.assertTrue(ev1.wait(timeout=2.0))
+            self.assertEqual(got1[0], 12)
+            self.assertIn(key_hex, proc._mk_cached_keys)
+
+            # 2) Warm request sends ONLY the 40-byte key-only tail (payload == b"")!
+            ev2 = threading.Event()
+            got2: list[Any] = []
+            with patch.object(proc, "ensure_awake", return_value=None):
+                rid2 = proc._submit(
+                    [10, 11], 8, False, 0.0, 1.0, 0, 2,
+                    lambda x: (got2.append(x), ev2.set() if isinstance(x, dict) else None),
+                    mongrel_kv=(0, wire), mongrel_kv_key=key_hex,
+                )
+            _, flg2, _, kb2, pl2 = _parse_mk_tail(written_pkts[-1])
+            self.assertEqual(flg2, ef.FLAG_MONGREL_KV | ef.FLAG_MONGREL_KV_CACHE_KEY)
+            self.assertEqual(kb2, key_raw)
+            self.assertEqual(pl2, b"")
+            _send_tok(rid2, 13)
+            _send_end(rid2)
+            self.assertTrue(ev2.wait(timeout=2.0))
+            self.assertEqual(got2[0], 13)
+
+            # 3) Warm request encountering engine LRU eviction (MK_CACHE_MISS) transparently retries ONCE with full payload!
+            ev3 = threading.Event()
+            got3: list[Any] = []
+            write_ev.clear()
+            with patch.object(proc, "ensure_awake", return_value=None):
+                rid3 = proc._submit(
+                    [10, 11], 8, False, 0.0, 1.0, 0, 3,
+                    lambda x: (got3.append(x), ev3.set() if isinstance(x, dict) else None),
+                    mongrel_kv=(0, wire), mongrel_kv_key=key_hex,
+                )
+            _, _, _, _, pl3_initial = _parse_mk_tail(written_pkts[-1])
+            self.assertEqual(pl3_initial, b"")
+            n_before_miss = len(written_pkts)
+            write_ev.clear()
+            _send_err(rid3, f"MK_CACHE_MISS:{key_hex}")
+            self.assertTrue(write_ev.wait(timeout=2.0))
+            self.assertEqual(len(written_pkts), n_before_miss + 1)
+            rid3_retry, flg3_retry, _, kb3_retry, pl3_retry = _parse_mk_tail(written_pkts[-1])
+            self.assertEqual(rid3_retry, rid3)
+            self.assertEqual(flg3_retry, ef.FLAG_MONGREL_KV | ef.FLAG_MONGREL_KV_CACHE_KEY)
+            self.assertEqual(kb3_retry, key_raw)
+            self.assertEqual(pl3_retry, wire)
+            _send_tok(rid3, 14)
+            _send_end(rid3)
+            self.assertTrue(ev3.wait(timeout=2.0))
+            self.assertEqual(got3[0], 14)
+            self.assertNotIn("error", got3[-1])
+            self.assertIn(key_hex, proc._mk_cached_keys)
+        finally:
+            stdout_w.close()
+            demux_t.join(timeout=2.0)
+            stdout_r.close()
+
+        # I5 & Issue 11: serve.inc full_slot no longer drains all pool lanes unconditionally & calls warmup_mongrelkv()!
+        serve_inc = (REPO_ROOT / "engine" / "serve.inc").read_text(encoding="utf-8")
+        self.assertNotIn("return (q.flags & (FLAG_THOUSAND_MINDS | FLAG_MONGREL_KV))", serve_inc)
+        self.assertIn("if (q.flags & FLAG_MONGREL_KV) return !mongrel_kv_fits_loan(q);", serve_inc)
+        self.assertIn("warmup_mongrelkv()", serve_inc)
 
 
 if __name__ == "__main__":

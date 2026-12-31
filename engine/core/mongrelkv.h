@@ -3,11 +3,16 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <list>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifndef DANKATTN_HAS_MONGRELKV
@@ -137,5 +142,107 @@ bool extract_qwen4_slot(const Qwen4Geometry& geom,
                         const ExtractQwen4Options& opts,
                         std::vector<uint8_t>& out_wire,
                         std::string* out_err);
+
+// Format a 32-byte SHA-256 cache key as lowercase 64-char hex.
+std::string hex_key_32(const std::array<uint8_t, 32>& key);
+
+// Lightweight runtime warmup hook (engine Metal 4 pipelines are AOT-compiled at boot;
+// this initializes the hydrated buffer cache & worker pool cleanly at startup).
+void warmup_mongrelkv();
+
+struct HydratedQwen4CacheEntry;
+
+// Thread-safe LRU-bounded engine-side cache of pre-packed Qwen4 hydrated slot buffers.
+// Eliminates redundant 24 MB OPUS transfers, MHSP wire decodes, 30L GDN dequantization,
+// and KV vperm/quantization repacking across repeated requests after ResetGuard wipes slot 0.
+class HydratedQwen4Cache {
+ public:
+  static constexpr size_t kDefaultMaxBytes = 256ull * 1024ull * 1024ull;  // 256 MiB
+  static constexpr size_t kDefaultMaxEntries = 8u;
+
+  explicit HydratedQwen4Cache(size_t max_bytes = kDefaultMaxBytes,
+                              size_t max_entries = kDefaultMaxEntries);
+  ~HydratedQwen4Cache();
+
+  HydratedQwen4Cache(const HydratedQwen4Cache&) = delete;
+  HydratedQwen4Cache& operator=(const HydratedQwen4Cache&) = delete;
+
+  static HydratedQwen4Cache& default_cache();
+
+  // Check if a hydrated entry for (key, kv8, geom) is cached and return its n_pos.
+  bool peek_cached_n_pos(const std::array<uint8_t, 32>& key,
+                         bool kv8,
+                         const Qwen4Geometry& geom,
+                         uint32_t* out_n_pos);
+
+  // Restore a cached hydrated entry directly into slot 0 via parallel memcpy.
+  // Returns false with out_found=false on cache miss (so caller can request full wire payload),
+  // or false with out_found=true if slot bounds / geometry checks fail.
+  bool restore_cached(const std::array<uint8_t, 32>& key,
+                      const Qwen4Geometry& geom,
+                      const Qwen4SlotView& slot,
+                      uint32_t pos_offset,
+                      size_t suffix_len,
+                      HydratedQwen4Info* out_info,
+                      bool* out_found,
+                      std::string* out_err);
+
+  // Hydrate from wire bytes into slot 0 and insert the pre-packed buffers into the LRU cache
+  // (if the entry fits within max_bytes).
+  bool hydrate_and_cache(const std::array<uint8_t, 32>& key,
+                         const Qwen4Geometry& geom,
+                         const Qwen4SlotView& slot,
+                         const uint8_t* wire,
+                         size_t wire_len,
+                         uint32_t pos_offset,
+                         size_t suffix_len,
+                         HydratedQwen4Info* out_info,
+                         std::string* out_err);
+
+  void clear();
+  size_t entry_count() const;
+  size_t total_bytes() const;
+  uint64_t hits() const;
+  uint64_t misses() const;
+
+ private:
+  struct CacheKey {
+    std::array<uint8_t, 32> sha256{};
+    uint64_t geom_sig = 0;
+    bool kv8 = false;
+    bool operator==(const CacheKey& o) const {
+      return kv8 == o.kv8 && geom_sig == o.geom_sig && sha256 == o.sha256;
+    }
+  };
+  struct CacheKeyHash {
+    size_t operator()(const CacheKey& k) const noexcept {
+      uint64_t h = k.geom_sig ^ (k.kv8 ? 0x9e3779b97f4a7c15ull : 0ull);
+      for (size_t i = 0; i < 32u; i += 8u) {
+        uint64_t w = 0;
+        std::memcpy(&w, k.sha256.data() + i, 8u);
+        h ^= w + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+      }
+      return static_cast<size_t>(h);
+    }
+  };
+  struct LruNode {
+    CacheKey key;
+    std::shared_ptr<const HydratedQwen4CacheEntry> entry;
+    size_t bytes = 0;
+  };
+
+  void insert_locked(const CacheKey& key,
+                     std::shared_ptr<const HydratedQwen4CacheEntry> entry,
+                     size_t bytes);
+
+  mutable std::mutex mu_;
+  size_t max_bytes_ = kDefaultMaxBytes;
+  size_t max_entries_ = kDefaultMaxEntries;
+  size_t total_bytes_ = 0;
+  uint64_t hits_ = 0;
+  uint64_t misses_ = 0;
+  std::list<LruNode> lru_;
+  std::unordered_map<CacheKey, std::list<LruNode>::iterator, CacheKeyHash> index_;
+};
 
 }  // namespace dankattn::mongrelkv

@@ -58,6 +58,7 @@ namespace serve {
 using dankattn::proto::END;
 using dankattn::proto::ERR;
 using dankattn::proto::FLAG_MONGREL_KV;
+using dankattn::proto::FLAG_MONGREL_KV_CACHE_KEY;
 using dankattn::proto::FLAG_THOUSAND_MINDS;
 using dankattn::proto::OpbmControl;
 using dankattn::proto::READY;
@@ -293,26 +294,64 @@ static void serve_minds(qwen::Model& model, Req& q) {
   }
 }
 
+// Build Qwen4Geometry from a live slot model without mutating buffers.
+static dankattn::mongrelkv::Qwen4Geometry build_qwen4_geometry(const qwen::Model& m, uint32_t eff_cap) {
+  dankattn::mongrelkv::Qwen4Geometry geom;
+  geom.H = m.H;
+  geom.HC = m.HC;
+  geom.nL = m.nL;
+  geom.vocab = m.vocab;
+  geom.nkv = m.nkv;
+  geom.hd = m.hd;
+  geom.ihd = m.ihd;
+  geom.ratio = m.ratio;
+  geom.nk = m.nk;
+  geom.nv = m.nv;
+  geom.dk = m.dk;
+  geom.dv = m.dv;
+  geom.dconv = 4u;
+  geom.ple_conv_k = 4u;
+  geom.ple_ngram = m.ngram ? m.ngram->ngram_size : 3u;
+  geom.cap = eff_cap;
+  geom.is_attn.resize(m.nL);
+  geom.is_ple.resize(m.nL);
+  for (uint32_t i = 0; i < m.nL; ++i) {
+    geom.is_attn[i] = m.L[i].attn ? 1u : 0u;
+    geom.is_ple[i] = m.L[i].ple ? 1u : 0u;
+  }
+  return geom;
+}
+
 // Serve one isolated Qwen4 request hydrated from a verified MHSP v1/v2 page.
-// Runs strictly solo on slot 0, bypasses SSD prefix-cache reads/writes and
-// speculation, and wipes the slot via RAII before returning.
+// Runs on slot 0 (cooperatively yielding to active pool lanes when fitting within loan_limit),
+// uses the bounded C++ HydratedQwen4Cache so ResetGuard wipes do not force 24 MB OPUS re-streams,
+// bypasses SSD prefix-cache reads/writes and speculation, and wipes slot 0 via RAII before returning.
 static void serve_mongrel_kv(qwen::Model& m, Req& q) {
   if (q.ids.empty() || !q.max_new) {
     error(q, "empty prompt or max_tokens 0");
     return;
   }
+  const uint32_t eff_cap = std::min(m.cap, m.loan_limit);
+  const auto geom = build_qwen4_geometry(m, eff_cap);
+  auto& mk_cache = dankattn::mongrelkv::HydratedQwen4Cache::default_cache();
+  const bool key_only = q.mongrel_kv.has_cache_key && q.mongrel_kv.payload.empty();
   uint32_t peek_n_pos = 0;
   std::string err;
-  if (!dankattn::mongrelkv::peek_mhsp_n_pos(
-          q.mongrel_kv.payload.data(), q.mongrel_kv.payload.size(), &peek_n_pos, &err)) {
+  if (key_only) {
+    if (!mk_cache.peek_cached_n_pos(q.mongrel_kv.cache_key, m.kv8, geom, &peek_n_pos)) {
+      error(q, "MK_CACHE_MISS:" + dankattn::mongrelkv::hex_key_32(q.mongrel_kv.cache_key));
+      return;
+    }
+  } else if (!dankattn::mongrelkv::peek_mhsp_n_pos(
+                 q.mongrel_kv.payload.data(), q.mongrel_kv.payload.size(), &peek_n_pos, &err)) {
     error(q, err);
     return;
   }
-  if (size_t(peek_n_pos) + q.ids.size() + 9u > size_t(m.cap)) {
-    error(q, "MHSP prefix + prompt exceeds context capacity of " + std::to_string(m.cap));
+  if (size_t(peek_n_pos) + q.ids.size() + 9u > size_t(eff_cap)) {
+    error(q, "MHSP prefix + prompt exceeds context capacity of " + std::to_string(eff_cap));
     return;
   }
-  const uint32_t avail_out = uint32_t(size_t(m.cap) - size_t(peek_n_pos) - q.ids.size() - 8u);
+  const uint32_t avail_out = uint32_t(size_t(eff_cap) - size_t(peek_n_pos) - q.ids.size() - 8u);
   const uint32_t max_new = std::min(q.max_new, avail_out);
   if (!max_new) {
     error(q, "MHSP prefix + prompt leaves no room for generation");
@@ -338,27 +377,7 @@ static void serve_mongrel_kv(qwen::Model& m, Req& q) {
     } guard_reset{m};
 
     m.ensure_kv_cap(std::min<size_t>(
-        m.cap, size_t(peek_n_pos) + q.ids.size() + max_new + qwen::MAXM));
-
-    dankattn::mongrelkv::Qwen4Geometry geom;
-    geom.H = m.H;
-    geom.HC = m.HC;
-    geom.nL = m.nL;
-    geom.vocab = m.vocab;
-    geom.nkv = m.nkv;
-    geom.hd = m.hd;
-    geom.ihd = m.ihd;
-    geom.ratio = m.ratio;
-    geom.nk = m.nk;
-    geom.nv = m.nv;
-    geom.dk = m.dk;
-    geom.dv = m.dv;
-    geom.dconv = 4u;
-    geom.ple_conv_k = 4u;
-    geom.ple_ngram = m.ngram ? m.ngram->ngram_size : 3u;
-    geom.cap = m.cap;
-    geom.is_attn.resize(m.nL);
-    geom.is_ple.resize(m.nL);
+        eff_cap, size_t(peek_n_pos) + q.ids.size() + max_new + qwen::MAXM));
 
     dankattn::mongrelkv::Qwen4SlotView view;
     view.layers.resize(m.nL);
@@ -368,8 +387,6 @@ static void serve_mongrel_kv(qwen::Model& m, Req& q) {
     view.kv8 = m.kv8;
     for (uint32_t i = 0; i < m.nL; ++i) {
       const qwen::Layer& l = m.L[i];
-      geom.is_attn[i] = l.attn ? 1u : 0u;
-      geom.is_ple[i] = l.ple ? 1u : 0u;
       auto& lv = view.layers[i];
       if (l.S) { lv.S = static_cast<float*>(l.S.contents); lv.S_bytes = l.S.length; }
       if (l.convh) { lv.convh = static_cast<float*>(l.convh.contents); lv.convh_bytes = l.convh.length; }
@@ -381,9 +398,27 @@ static void serve_mongrel_kv(qwen::Model& m, Req& q) {
     }
 
     dankattn::mongrelkv::HydratedQwen4Info hinfo;
-    if (!dankattn::mongrelkv::hydrate_qwen4_slot(
-            geom, view, q.mongrel_kv.payload.data(), q.mongrel_kv.payload.size(),
-            q.mongrel_kv.pos_offset, q.ids.size(), &hinfo, &err)) {
+    bool hydrated_ok = false;
+    if (key_only) {
+      bool found = false;
+      hydrated_ok = mk_cache.restore_cached(
+          q.mongrel_kv.cache_key, geom, view, q.mongrel_kv.pos_offset, q.ids.size(),
+          &hinfo, &found, &err);
+      if (!hydrated_ok && !found) {
+        error(q, "MK_CACHE_MISS:" + dankattn::mongrelkv::hex_key_32(q.mongrel_kv.cache_key));
+        return;
+      }
+    } else if (q.mongrel_kv.has_cache_key) {
+      hydrated_ok = mk_cache.hydrate_and_cache(
+          q.mongrel_kv.cache_key, geom, view,
+          q.mongrel_kv.payload.data(), q.mongrel_kv.payload.size(),
+          q.mongrel_kv.pos_offset, q.ids.size(), &hinfo, &err);
+    } else {
+      hydrated_ok = dankattn::mongrelkv::hydrate_qwen4_slot(
+          geom, view, q.mongrel_kv.payload.data(), q.mongrel_kv.payload.size(),
+          q.mongrel_kv.pos_offset, q.ids.size(), &hinfo, &err);
+    }
+    if (!hydrated_ok) {
       error(q, err);
       return;
     }
@@ -420,7 +455,7 @@ static void serve_mongrel_kv(qwen::Model& m, Req& q) {
         if (q.cancel || dankattn::sched::is_stop_token(m.eos, q, t)) return true;
         n++;
         if (guard.push(t, loop_guard_lim)) { length = true; return true; }
-        if (n >= max_new || m.pos + 2 >= m.cap) { length = true; return true; }
+        if (n >= max_new || m.pos + 2 >= eff_cap) { length = true; return true; }
         return false;
       };
       for (;;) {
@@ -449,7 +484,7 @@ static void serve_mongrel_kv(qwen::Model& m, Req& q) {
         if (q.cancel || dankattn::sched::is_stop_token(m.eos, q, tok)) break;
         n++;
         if (guard.push(tok, loop_guard_lim)) { length = true; break; }
-        if (n >= max_new || m.pos + 2 >= m.cap) { length = true; break; }
+        if (n >= max_new || m.pos + 2 >= eff_cap) { length = true; break; }
         tok = m.feed({tok}, /*with_mtp=*/false, nullptr);
       }
     }
@@ -868,9 +903,10 @@ struct Server {
       if ((q->minds.options & ~3u) || q->minds.batch_width > 16) why = "invalid Thousand Minds options or batch width";
     }
     if (why.empty() && (q->flags & FLAG_MONGREL_KV)) {
-      constexpr uint32_t supported = FLAG_MONGREL_KV | 8u | 16u | 64u | 128u | 256u;
+      constexpr uint32_t supported =
+          FLAG_MONGREL_KV | FLAG_MONGREL_KV_CACHE_KEY | 8u | 16u | 64u | 128u | 256u;
       if (q->flags & ~supported) why = "incompatible OPUS flags for MongrelKV (disable speculation, groups, vision, thinking budget, prediction, and LoRA)";
-      else if (q->mongrel_kv.payload.empty()) why = "empty MongrelKV payload";
+      else if (q->mongrel_kv.payload.empty() && !q->mongrel_kv.has_cache_key) why = "empty MongrelKV payload";
       else if (q->mongrel_kv.pos_offset != 0u) why = "non-zero pos_offset is unsupported for MHSP pages";
     }
     if (why.empty()) return false;
@@ -1974,10 +2010,34 @@ struct Server {
     Pending pending;
     auto drop = [](const ReqP& q) { cancel_queued(*q); forget(q->rid); };
     // Hold later arrivals in the inbox once a request needs the full slot.
-    // Trees also drain active lanes before taking over their shared scratch.
-    // No request may keep a stale wide-lane assignment across reclamation.
+    // Trees always drain active lanes before taking over their shared scratch.
+    // FLAG_MONGREL_KV only requires reclaiming lent slot tail when n_pos + prompt + max_new
+    // exceeds loan.limit (I5: stop blanket draining all pool lanes on FLAG_MONGREL_KV!).
+    auto mongrel_kv_fits_loan = [&](const Req& q) -> bool {
+      if (!lending || slots.empty()) return true;
+      uint32_t n_pos = 0;
+      if (q.mongrel_kv.has_cache_key && q.mongrel_kv.payload.empty()) {
+        const auto g = build_qwen4_geometry(*slots[0], std::min(slots[0]->cap, loan.limit));
+        if (!dankattn::mongrelkv::HydratedQwen4Cache::default_cache().peek_cached_n_pos(
+                q.mongrel_kv.cache_key, slots[0]->kv8, g, &n_pos)) {
+          return true;  // Cache miss replies immediately with MK_CACHE_MISS without touching KV.
+        }
+      } else {
+        std::string ignore_err;
+        if (!dankattn::mongrelkv::peek_mhsp_n_pos(
+                q.mongrel_kv.payload.data(), q.mongrel_kv.payload.size(), &n_pos, &ignore_err)) {
+          return true;  // Malformed payload replies with error without reclaiming lanes.
+        }
+      }
+      const uint64_t need = uint64_t(n_pos) + uint64_t(q.ids.size()) +
+                            uint64_t(q.max_new) + uint64_t(dankattn::plan::reserve);
+      return need <= uint64_t(loan.limit);
+    };
     auto full_slot = [&](const Req& q) {
-      return (q.flags & (FLAG_THOUSAND_MINDS | FLAG_MONGREL_KV)) || (lending && !loan.fits_slot(q));
+      if (q.flags & FLAG_THOUSAND_MINDS) return true;
+      if (!lending) return false;
+      if (q.flags & FLAG_MONGREL_KV) return !mongrel_kv_fits_loan(q);
+      return !loan.fits_slot(q);
     };
     auto draining = [&]() {
       return !slot_q.empty() && full_slot(*slot_q.back());
@@ -2102,6 +2162,26 @@ struct Server {
           serve_minds(*slots[0], *q);
           forget(q->rid);
         } else if (q->flags & FLAG_MONGREL_KV) {
+          auto has_work = [&]() -> bool {
+            if (!runs.empty() || !lane_q.empty()) return true;
+            if (draining()) return false;
+            std::lock_guard<std::mutex> lk(in.mu);
+            return !in.queue.empty();
+          };
+          auto yield_step = [&]() {
+            receive(false);
+            admit_waiters(ready_group(pending));
+            step_pool_lanes(q->control.parked());
+          };
+          struct MkYieldGuard {
+            Server& s;
+            ~MkYieldGuard() {
+              s.in_slot = false;
+              for (auto& sl : s.slots) { sl->has_yield_work = nullptr; sl->on_round_yield = nullptr; }
+            }
+          } yg{*this};
+          in_slot = true;
+          for (auto& sl : slots) { sl->has_yield_work = has_work; sl->on_round_yield = yield_step; }
           serve_mongrel_kv(*slots[0], *q);
           forget(q->rid);
         } else {
@@ -2140,6 +2220,7 @@ struct Server {
 
   void run() {
     auto& in = inbox_state();
+    dankattn::mongrelkv::warmup_mongrelkv();
     if (!slots.empty()) pcache().init(*slots[0]);
     in.start_reader(dankattn::proto::ReadOpts{.keep_images = !slots.empty() && slots[0]->vision != nullptr,
                                              .on_opbm = receive_opbm});

@@ -1,6 +1,7 @@
 // Shared OPUS/OPCX binary framing, request parser, and token-prefix helpers for DankAttn serve loops.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -24,6 +25,7 @@ constexpr uint32_t MAGIC_OPBM = 0x4D42504Fu;      // 'OPBM' (batched tree gramma
 constexpr uint32_t FLAG_THOUSAND_MINDS = 16384u;  // 0x4000, length-delimited tail on OPUS
 constexpr uint32_t FLAG_LORA_ID = 32768u;         // 0x8000, trailing u32 adapter slot (0=base, 1..N=loaded LoRA)
 constexpr uint32_t FLAG_MONGREL_KV = 65536u;      // 0x10000, length-delimited MongrelKV page tail on OPUS
+constexpr uint32_t FLAG_MONGREL_KV_CACHE_KEY = 131072u;  // 0x20000, 32-byte sha256 key before optional payload (len=0 => warm cache lookup)
 
 constexpr uint32_t END = 0xFFFFFFFFu;
 constexpr uint32_t ERR = 0xFFFFFFFEu;
@@ -144,6 +146,8 @@ struct MindsExt {
 
 struct MongrelKvExt {
   uint32_t pos_offset = 0;
+  bool has_cache_key = false;
+  std::array<uint8_t, 32> cache_key{};
   std::vector<uint8_t> payload;
 };
 
@@ -475,11 +479,21 @@ inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
   }
   if (out_req.flags & FLAG_MONGREL_KV) {
     uint32_t mh[2] = {0, 0};  // pos_offset, payload_bytes
-    if (!rd(mh, 8, in) || mh[1] == 0u || mh[1] > MAX_MONGREL_KV_BYTES) return PacketKind::Eof;
+    if (!rd(mh, 8, in) || mh[1] > MAX_MONGREL_KV_BYTES) return PacketKind::Eof;
+    out_req.mongrel_kv = {};
     out_req.mongrel_kv.pos_offset = mh[0];
-    out_req.mongrel_kv.payload.resize(mh[1]);
-    if (!rd(out_req.mongrel_kv.payload.data(), mh[1], in)) return PacketKind::Eof;
+    if (out_req.flags & FLAG_MONGREL_KV_CACHE_KEY) {
+      if (!rd(out_req.mongrel_kv.cache_key.data(), 32u, in)) return PacketKind::Eof;
+      out_req.mongrel_kv.has_cache_key = true;
+    } else if (mh[1] == 0u) {
+      return PacketKind::Eof;
+    }
+    if (mh[1] > 0u) {
+      out_req.mongrel_kv.payload.resize(mh[1]);
+      if (!rd(out_req.mongrel_kv.payload.data(), mh[1], in)) return PacketKind::Eof;
+    }
   } else {
+    if (out_req.flags & FLAG_MONGREL_KV_CACHE_KEY) return PacketKind::Eof;
     out_req.mongrel_kv = {};
   }
   return PacketKind::Request;

@@ -7,13 +7,16 @@ directly with zero duplicated wire codec or security code.
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
 import re
 import stat
 import threading
+import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +27,10 @@ try:
         MHSP_LAYER_TYPE_GDN,
         MHSP_LAYER_TYPE_MTP,
         MHSP_LAYER_TYPE_QSA,
+        MHSP_PRESENCE_CONV,
+        MHSP_PRESENCE_GDN,
+        MHSP_PRESENCE_INDEXER,
+        MHSP_PRESENCE_KV,
         CascadeStatePage,
         LoadedMongrelKVPage,
         MongrelKVError,
@@ -35,6 +42,8 @@ try:
         extract_chat_system_prompt,
         load_mongrelkv_page,
         parse_mongrelkv_page,
+        parse_mongrelkv_page_metadata,
+        verify_blob_digests,
         verify_effective_system_prompt,
         verify_local_model_base_fingerprint,
         verify_page_security,
@@ -55,6 +64,10 @@ except ImportError:
     MHSP_LAYER_TYPE_GDN = 1
     MHSP_LAYER_TYPE_MTP = 3
     MHSP_LAYER_TYPE_QSA = 2
+    MHSP_PRESENCE_KV = 1
+    MHSP_PRESENCE_INDEXER = 2
+    MHSP_PRESENCE_GDN = 4
+    MHSP_PRESENCE_CONV = 8
     CascadeStatePage = None
     LoadedMongrelKVPage = None
     MongrelKVError = ValueError
@@ -66,6 +79,8 @@ except ImportError:
     extract_chat_system_prompt = None
     load_mongrelkv_page = None
     parse_mongrelkv_page = None
+    parse_mongrelkv_page_metadata = None
+    verify_blob_digests = None
     verify_effective_system_prompt = None
     verify_local_model_base_fingerprint = None
     verify_page_security = None
@@ -197,6 +212,7 @@ class MongrelKVServerPolicy:
     pack_dir: str | None = None
     cap: int = 131072
     pack_config: Mapping[str, Any] | None = None
+    immutable_page_cache: bool = False
 
     @classmethod
     def from_cli(
@@ -208,6 +224,7 @@ class MongrelKVServerPolicy:
         supported_arch: str,
         pack_dir: str | None = None,
         cap: int = 131072,
+        immutable_page_cache: bool = False,
     ) -> MongrelKVServerPolicy:
         norm_dir = (allowed_dir or "").strip()
         if norm_dir:
@@ -241,6 +258,7 @@ class MongrelKVServerPolicy:
             pack_dir=pack_dir,
             cap=int(cap),
             pack_config=pack_cfg,
+            immutable_page_cache=bool(immutable_page_cache),
         )
 
 
@@ -408,7 +426,7 @@ class MongrelKVPageStore:
         if not wire_bytes or len(wire_bytes) > self._max_bytes:
             raise MongrelKVRequestError("MongrelKV page payload empty or exceeds 256 MiB ceiling")
         try:
-            page = parse_mongrelkv_page(wire_bytes)
+            page = parse_mongrelkv_page_metadata(wire_bytes)
             sha_hex, crc_val = verify_page_security(wire_bytes, page)
         except MongrelKVError as exc:
             raise MongrelKVRequestError(str(exc)) from exc
@@ -990,6 +1008,7 @@ def _validate_qwen4_pack_geometry(
 ) -> dict[int, int]:
     """Validate MHSP header, layer completeness, and MoE/PLE/layer_types against Qwen4 pack."""
     hdr = page.header
+    decoded = bool(getattr(page, "tensors_decoded", True))
     seen: set[int] = set()
     layer_types_map: dict[int, int] = {}
     for layer in page.layers:
@@ -1004,18 +1023,230 @@ def _validate_qwen4_pack_geometry(
         seen.add(lid)
         layer_types_map[lid] = ltype
         if ltype == MHSP_LAYER_TYPE_QSA:
-            if layer.k_bytes is None or layer.v_bytes is None or layer.indexer is None:
-                raise MongrelKVRequestError(
-                    f"MHSP QSA layer {lid} is missing required KV or indexer state"
-                )
-        elif ltype == MHSP_LAYER_TYPE_GDN and (
-            layer.gdn is None or layer.gdn.conv_state is None or layer.gdn.state is None
-        ):
-            raise MongrelKVRequestError(
-                f"MHSP GDN layer {lid} is missing required conv_state or recurrent state"
-            )
+            if decoded:
+                if layer.k_bytes is None or layer.v_bytes is None or layer.indexer is None:
+                    raise MongrelKVRequestError(
+                        f"MHSP QSA layer {lid} is missing required KV or indexer state"
+                    )
+            else:
+                req_qsa = MHSP_PRESENCE_KV | MHSP_PRESENCE_INDEXER
+                if (int(layer.row.presence) & req_qsa) != req_qsa:
+                    raise MongrelKVRequestError(
+                        f"MHSP QSA layer {lid} is missing required KV or indexer state"
+                    )
+        elif ltype == MHSP_LAYER_TYPE_GDN:
+            if decoded:
+                if (
+                    layer.gdn is None
+                    or layer.gdn.conv_state is None
+                    or layer.gdn.state is None
+                ):
+                    raise MongrelKVRequestError(
+                        f"MHSP GDN layer {lid} is missing required conv_state or recurrent state"
+                    )
+            else:
+                req_gdn = MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN
+                if (int(layer.row.presence) & req_gdn) != req_gdn:
+                    raise MongrelKVRequestError(
+                        f"MHSP GDN layer {lid} is missing required conv_state or recurrent state"
+                    )
     _validate_qwen4_header_and_layers(hdr, layer_types_map, pack_config)
     return layer_types_map
+
+
+def _verify_manifest_temporal_window(
+    manifest: Mapping[str, Any] | None, current_unix_ts: int | None
+) -> None:
+    """Enforce manifest [valid_from_ts, valid_to_ts] validity window (fail-closed)."""
+    if current_unix_ts is None:
+        return
+    if isinstance(current_unix_ts, bool) or not isinstance(current_unix_ts, int):
+        raise MongrelKVSecurityError(
+            f"current_unix_ts must be an integer, got {current_unix_ts!r}"
+        )
+    if manifest is None:
+        raise MongrelKVSecurityError(
+            "Temporal window validation requires a MongrelKV manifest"
+        )
+    vf = manifest.get("valid_from_ts", 0)
+    vt = manifest.get("valid_to_ts", 0)
+    if (
+        isinstance(vf, bool)
+        or isinstance(vt, bool)
+        or not isinstance(vf, int)
+        or not isinstance(vt, int)
+        or current_unix_ts < vf
+        or (vt > 0 and current_unix_ts > vt)
+    ):
+        raise MongrelKVSecurityError(
+            f"Manifest validity window [{vf}, {vt}] excludes timestamp {current_unix_ts}"
+        )
+
+
+@dataclass(frozen=True)
+class _CachedVerifiedMetadata:
+    loaded: Any
+    raw_blob: bytes | None = None
+
+
+class MongrelKVMetadataCache:
+    """Bounded TOCTOU-safe digest-keyed metadata cache + opt-in immutable path cache.
+
+    By default (``immutable_page_cache=False``), every request performs a confined
+    single-read from disk, hashes the bytes, and only skips re-parsing / re-HMACing
+    when the exact ``(blob_sha256, manifest_sha256, sidecar_sha256, hmac_key_digest,
+    strict_bolt_geometry)`` digest matches. Per-request pins and temporal validity
+    windows ``[valid_from_ts, valid_to_ts]`` are ALWAYS enforced on every hit.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = 32,
+        max_immutable_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
+        immutable_page_cache: bool = False,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._max_entries = max(1, int(max_entries))
+        self._max_immutable_bytes = max(1, int(max_immutable_bytes))
+        self.immutable_page_cache = bool(immutable_page_cache)
+        self._digest_entries: OrderedDict[
+            tuple[str, str, str, str, bool], _CachedVerifiedMetadata
+        ] = OrderedDict()
+        self._path_entries: OrderedDict[
+            tuple[str, str, bool], _CachedVerifiedMetadata
+        ] = OrderedDict()
+        self._path_bytes = 0
+        self.digest_hits = 0
+        self.digest_misses = 0
+        self.path_hits = 0
+
+    def get_by_digest(
+        self, key: tuple[str, str, str, str, bool]
+    ) -> _CachedVerifiedMetadata | None:
+        with self._lock:
+            entry = self._digest_entries.get(key)
+            if entry is not None:
+                self._digest_entries.move_to_end(key)
+                self.digest_hits += 1
+            else:
+                self.digest_misses += 1
+            return entry
+
+    def put_by_digest(
+        self, key: tuple[str, str, str, str, bool], loaded: Any
+    ) -> None:
+        with self._lock:
+            self._digest_entries[key] = _CachedVerifiedMetadata(
+                loaded=loaded, raw_blob=None
+            )
+            self._digest_entries.move_to_end(key)
+            while len(self._digest_entries) > self._max_entries:
+                self._digest_entries.popitem(last=False)
+
+    def get_by_path(
+        self, key: tuple[str, str, bool], *, allow_immutable: bool = False
+    ) -> _CachedVerifiedMetadata | None:
+        if not (self.immutable_page_cache or allow_immutable):
+            return None
+        with self._lock:
+            entry = self._path_entries.get(key)
+            if entry is not None:
+                self._path_entries.move_to_end(key)
+                self.path_hits += 1
+            return entry
+
+    def put_by_path(
+        self,
+        key: tuple[str, str, bool],
+        loaded: Any,
+        raw_blob: bytes,
+        *,
+        allow_immutable: bool = False,
+    ) -> None:
+        if not (self.immutable_page_cache or allow_immutable):
+            return
+        nbytes = len(raw_blob)
+        if nbytes > self._max_immutable_bytes:
+            return
+        with self._lock:
+            old = self._path_entries.pop(key, None)
+            if old is not None and old.raw_blob is not None:
+                self._path_bytes -= len(old.raw_blob)
+            while self._path_entries and (
+                len(self._path_entries) >= self._max_entries
+                or self._path_bytes + nbytes > self._max_immutable_bytes
+            ):
+                _, evicted = self._path_entries.popitem(last=False)
+                if evicted.raw_blob is not None:
+                    self._path_bytes -= len(evicted.raw_blob)
+            self._path_entries[key] = _CachedVerifiedMetadata(
+                loaded=loaded, raw_blob=raw_blob
+            )
+            self._path_bytes += nbytes
+
+    def clear(self) -> None:
+        with self._lock:
+            self._digest_entries.clear()
+            self._path_entries.clear()
+            self._path_bytes = 0
+
+
+_DEFAULT_METADATA_CACHE = MongrelKVMetadataCache(immutable_page_cache=False)
+
+
+def get_default_mongrelkv_metadata_cache() -> MongrelKVMetadataCache:
+    return _DEFAULT_METADATA_CACHE
+
+
+def _verify_cached_loaded_expectations(
+    loaded: Any,
+    opts: MongrelKVRequestOptions,
+    *,
+    effective_unix_ts: int | None,
+) -> None:
+    """Re-verify per-request expectations & temporal window on a metadata cache hit."""
+    if opts.expected_crc32 is not None or opts.expected_sha256 is not None:
+        verify_blob_digests(
+            b"",
+            expected_sha256=opts.expected_sha256,
+            expected_crc32=opts.expected_crc32,
+            precomputed_sha256=loaded.sha256,
+            precomputed_crc32=loaded.crc32,
+        )
+    if opts.expected_system_prompt_sha256 is not None:
+        want_sys = _normalize_hex_digest(
+            opts.expected_system_prompt_sha256, "expected_system_prompt_sha256"
+        )
+        got_sys = getattr(loaded, "system_prompt_sha256", None)
+        if got_sys is None or not hmac.compare_digest(got_sys, want_sys):
+            raise MongrelKVSecurityError(
+                "MongrelKV manifest system_prompt_sha256 missing or mismatches expected_system_prompt_sha256"
+            )
+    if opts.expected_base_fingerprint is not None:
+        want_bfp = _normalize_hex_digest(
+            opts.expected_base_fingerprint, "expected_base_fingerprint"
+        )
+        got_bfp = getattr(loaded, "base_fingerprint", None)
+        if got_bfp is None or not hmac.compare_digest(got_bfp, want_bfp):
+            raise MongrelKVSecurityError(
+                "MongrelKV manifest base_fingerprint missing or mismatches expected_base_fingerprint"
+            )
+    if (
+        opts.expected_tokenizer_fingerprint is not None
+        or opts.expected_adapter_fingerprint is not None
+    ):
+        env = getattr(loaded.page, "envelope", None)
+        if env is None:
+            raise MongrelKVSecurityError(
+                "Tokenizer/adapter fingerprint check requires a hybrid page envelope"
+            )
+        env.verify_fingerprints(
+            expected_model=None,
+            expected_tokenizer=opts.expected_tokenizer_fingerprint,
+            expected_adapter=opts.expected_adapter_fingerprint,
+        )
+    _verify_manifest_temporal_window(loaded.manifest, effective_unix_ts)
 
 
 def _verify_resident_page_expectations(
@@ -1055,13 +1286,36 @@ def _load_confined_verified_page_and_raw_bytes(
     allowed_dir: str,
     opts: MongrelKVRequestOptions,
     hmac_key: bytes | None,
+    current_unix_ts: int | None = None,
+    metadata_cache: MongrelKVMetadataCache | None = None,
+    immutable_page_cache: bool = False,
 ) -> tuple[Any, bytes]:
     """Single-read descriptor-pinned confined load returning (LoadedMongrelKVPage, raw_wire_bytes).
 
-    Uses canonical ``mongrelkv.security`` helpers directly so the exact on-disk
-    verified bytes are transmitted verbatim over OPUS without TOCTOU re-reads
-    or lossy re-encoding.
+    Uses ``parse_mongrelkv_page_metadata`` (``decode_tensors=False``,
+    ``decode_recurrent_states=False``) so Python NEVER performs a 30L CPU FP32 GDN
+    decode before handing raw wire bytes to DankAttn's C++ engine, and pairs it with
+    a bounded TOCTOU-safe digest cache (plus opt-in ``immutable_page_cache``).
     """
+    cache = metadata_cache if metadata_cache is not None else _DEFAULT_METADATA_CACHE
+    hmac_digest = (
+        hashlib.sha256(hmac_key).hexdigest() if hmac_key is not None else ""
+    )
+    use_immutable_path = bool(immutable_page_cache or cache.immutable_page_cache)
+    path_key = (f"{allowed_dir}:{page_ref}", hmac_digest, bool(opts.strict_bolt_geometry))
+    if use_immutable_path:
+        path_hit = cache.get_by_path(path_key, allow_immutable=True)
+        if path_hit is not None and path_hit.raw_blob is not None:
+            eff_ts = (
+                current_unix_ts
+                if current_unix_ts is not None
+                else (int(time.time()) if path_hit.loaded.manifest is not None else None)
+            )
+            _verify_cached_loaded_expectations(
+                path_hit.loaded, opts, effective_unix_ts=eff_ts
+            )
+            return path_hit.loaded, path_hit.raw_blob
+
     parent_fd, leaf, resolved = _open_confined_parent_dirfd(allowed_dir, page_ref)
     try:
         raw_blob = _read_confined_leaf(
@@ -1092,14 +1346,51 @@ def _load_confined_verified_page_and_raw_bytes(
                 f"{leaf}.manifest.json",
                 optional=True,
             )
-        if raw_manifest is not None:
-            manifest_obj = parse_strict_json_object(
-                raw_manifest, f"{stem}.manifest.json"
-            )
     finally:
         os.close(parent_fd)
 
-    page = parse_mongrelkv_page(
+    blob_sha256_pre = hashlib.sha256(raw_blob).hexdigest()
+    manifest_sha256 = (
+        hashlib.sha256(raw_manifest).hexdigest() if raw_manifest is not None else ""
+    )
+    sidecar_sha256 = (
+        hashlib.sha256(raw_sidecar_bytes).hexdigest()
+        if raw_sidecar_bytes is not None
+        else ""
+    )
+    digest_key = (
+        blob_sha256_pre,
+        manifest_sha256,
+        sidecar_sha256,
+        hmac_digest,
+        bool(opts.strict_bolt_geometry),
+    )
+
+    cached = cache.get_by_digest(digest_key)
+    if cached is not None:
+        eff_ts = (
+            current_unix_ts
+            if current_unix_ts is not None
+            else (int(time.time()) if cached.loaded.manifest is not None else None)
+        )
+        _verify_cached_loaded_expectations(
+            cached.loaded, opts, effective_unix_ts=eff_ts
+        )
+        if use_immutable_path:
+            cache.put_by_path(path_key, cached.loaded, raw_blob, allow_immutable=True)
+        return cached.loaded, raw_blob
+
+    if raw_manifest is not None:
+        manifest_obj = parse_strict_json_object(
+            raw_manifest, f"{stem}.manifest.json"
+        )
+
+    eff_ts = (
+        current_unix_ts
+        if current_unix_ts is not None
+        else (int(time.time()) if manifest_obj is not None else None)
+    )
+    page = parse_mongrelkv_page_metadata(
         raw_blob, strict_bolt_geometry=opts.strict_bolt_geometry
     )
     blob_sha256, blob_crc32 = verify_page_security(
@@ -1109,11 +1400,13 @@ def _load_confined_verified_page_and_raw_bytes(
         raw_sidecar_bytes=raw_sidecar_bytes,
         expected_crc32=opts.expected_crc32,
         expected_sha256=opts.expected_sha256,
+        precomputed_sha256=blob_sha256_pre,
         expected_system_prompt_sha256=opts.expected_system_prompt_sha256,
         expected_base_fingerprint=opts.expected_base_fingerprint,
         expected_tokenizer_fingerprint=opts.expected_tokenizer_fingerprint,
         expected_adapter_fingerprint=opts.expected_adapter_fingerprint,
         hmac_key=hmac_key,
+        current_unix_ts=eff_ts,
     )
     loaded = LoadedMongrelKVPage(
         page=page,
@@ -1123,6 +1416,9 @@ def _load_confined_verified_page_and_raw_bytes(
         manifest=manifest_obj,
         source_path=resolved,
     )
+    cache.put_by_digest(digest_key, loaded)
+    if use_immutable_path:
+        cache.put_by_path(path_key, loaded, raw_blob, allow_immutable=True)
     return loaded, raw_blob
 
 
@@ -1137,6 +1433,8 @@ def prepare_mongrel_kv_request(
     is_chat: bool = False,
     page_store: MongrelKVPageStore | None = None,
     tenant_header: str | None = None,
+    current_unix_ts: int | None = None,
+    metadata_cache: MongrelKVMetadataCache | None = None,
 ) -> PreparedMongrelKV | None:
     """Validate and load a MongrelKV page for a DankAttn HTTP request (fail-closed)."""
     if not has_mongrel_kv_fields(body):
@@ -1212,6 +1510,7 @@ def prepare_mongrel_kv_request(
             raw_wire_bytes = entry.wire_bytes
             if entry.envelope is not None and entry.header is not None:
                 _verify_resident_page_expectations(entry, opts)
+                _verify_manifest_temporal_window(None, current_unix_ts)
                 loaded = LoadedMongrelKVPage(
                     page=None,
                     sha256=entry.sha256,
@@ -1222,7 +1521,7 @@ def prepare_mongrel_kv_request(
                 )
                 resident_hit = entry
             else:
-                page = parse_mongrelkv_page(
+                page = parse_mongrelkv_page_metadata(
                     raw_wire_bytes, strict_bolt_geometry=opts.strict_bolt_geometry
                 )
                 blob_sha256, blob_crc32 = verify_page_security(
@@ -1233,6 +1532,7 @@ def prepare_mongrel_kv_request(
                     expected_base_fingerprint=opts.expected_base_fingerprint,
                     expected_tokenizer_fingerprint=opts.expected_tokenizer_fingerprint,
                     expected_adapter_fingerprint=opts.expected_adapter_fingerprint,
+                    current_unix_ts=current_unix_ts,
                 )
                 loaded = LoadedMongrelKVPage(
                     page=page,
@@ -1248,6 +1548,9 @@ def prepare_mongrel_kv_request(
                 allowed_dir=policy.allowed_dir,
                 opts=opts,
                 hmac_key=policy.hmac_key,
+                current_unix_ts=current_unix_ts,
+                metadata_cache=metadata_cache,
+                immutable_page_cache=policy.immutable_page_cache,
             )
         has_sys_binding = (
             loaded.system_prompt_sha256 is not None

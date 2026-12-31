@@ -16,10 +16,68 @@
 
 namespace dankattn::mongrelkv {
 
+struct HydratedQwen4CacheEntry {
+  struct QsaLayer {
+    uint32_t lid = 0;
+    std::vector<uint16_t> k_bf16;
+    std::vector<uint16_t> v_bf16;
+    std::vector<int8_t> k_q8;
+    std::vector<uint16_t> k_scales;
+    std::vector<int8_t> v_q8;
+    std::vector<uint16_t> v_scales;
+    std::vector<uint16_t> rawk_bf16;
+    std::vector<float> bk_f32;
+    uint32_t n_pool = 0;
+  };
+  struct GdnLayer {
+    uint32_t lid = 0;
+    std::vector<float> conv_f32;
+    std::vector<float> state_f32;
+  };
+
+  uint32_t version = 0;
+  uint32_t n_pos = 0;
+  uint32_t ple_index = 0;
+  bool kv8 = false;
+  bool mtp_present = false;
+  std::vector<uint32_t> tok_hist;
+  std::vector<float> ple_conv_f32;
+  std::vector<float> h_last_row_f32;
+  std::vector<QsaLayer> qsa;
+  std::vector<GdnLayer> gdn;
+  size_t total_bytes = 0;
+};
+
 namespace {
 
 inline void set_err(std::string* out, const std::string& msg) {
   if (out) *out = msg;
+}
+
+inline uint64_t geom_signature(const Qwen4Geometry& g) {
+  uint64_t h = 1469598103934665603ull;
+  auto mix = [&](uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ull;
+  };
+  mix(g.H); mix(g.HC); mix(g.nL); mix(g.vocab);
+  mix(g.nkv); mix(g.hd); mix(g.ihd); mix(g.ratio);
+  mix(g.nk); mix(g.nv); mix(g.dk); mix(g.dv);
+  mix(g.dconv); mix(g.ple_conv_k); mix(g.ple_ngram);
+  for (uint8_t b : g.is_attn) mix(b);
+  mix(0xFF01u);
+  for (uint8_t b : g.is_ple) mix(b);
+  return h;
+}
+
+inline size_t env_size_or(const char* name, size_t fallback, size_t scale) {
+  const char* raw = std::getenv(name);
+  if (!raw || !*raw) return fallback;
+  char* end = nullptr;
+  const unsigned long long v = std::strtoull(raw, &end, 10);
+  if (end == raw || (end && *end != '\0')) return fallback;
+  if (scale > 1u && v > (std::numeric_limits<size_t>::max() / scale)) return fallback;
+  return static_cast<size_t>(v) * scale;
 }
 
 #if DANKATTN_HAS_MONGRELKV
@@ -311,7 +369,603 @@ bool validate_chsp_wire_fail_closed(const uint8_t* wire, size_t wire_len, std::s
 
 #endif  // DANKATTN_HAS_MONGRELKV
 
+#if DANKATTN_HAS_MONGRELKV
+bool validate_and_commit_entry(const Qwen4Geometry& geom,
+                               const Qwen4SlotView& slot,
+                               const HydratedQwen4CacheEntry& entry,
+                               uint32_t pos_offset,
+                               size_t suffix_len,
+                               HydratedQwen4Info* out_info,
+                               std::string* out_err) {
+  if (pos_offset != 0u) {
+    set_err(out_err, "non-zero pos_offset is unsupported for MHSP hybrid recurrent-state pages");
+    return false;
+  }
+  if (slot.kv8 != entry.kv8) {
+    set_err(out_err, "cached hydrated MHSP kv8 layout mismatch");
+    return false;
+  }
+  const uint32_t n_pos = entry.n_pos;
+  if (geom.nL == 0 || geom.is_attn.size() != geom.nL || geom.is_ple.size() != geom.nL ||
+      slot.layers.size() != geom.nL) {
+    set_err(out_err, "Qwen4 slot geometry or view vector size mismatch");
+    return false;
+  }
+  if (n_pos == 0 || geom.cap < 9u || size_t(n_pos) > size_t(geom.cap) - 9u ||
+      suffix_len > size_t(geom.cap) - 9u - size_t(n_pos)) {
+    set_err(out_err, "MHSP n_pos + prompt suffix exceeds serving context capacity");
+    return false;
+  }
+  if (n_pos > slot.kv_cap) {
+    set_err(out_err, "MHSP n_pos exceeds allocated Qwen4 KV buffer capacity");
+    return false;
+  }
+  if (entry.ple_index >= geom.nL || !geom.is_ple[entry.ple_index]) {
+    set_err(out_err, "cached MHSP ple_index mismatches loaded Qwen4 pack PLE layer");
+    return false;
+  }
+  const auto& ple_view = slot.layers[entry.ple_index];
+  const size_t ple_elems = entry.ple_conv_f32.size();
+  if (!ple_view.plehist || ple_view.plehist_bytes < 2u * ple_elems * sizeof(float)) {
+    set_err(out_err, "target Qwen4 PLE history buffer is null or too small");
+    return false;
+  }
+  const size_t nextn_elems = entry.h_last_row_f32.size();
+  if (slot.h_last_row && slot.h_last_row_bytes < nextn_elems * sizeof(float)) {
+    set_err(out_err, "target Qwen4 h_last_row buffer is too small");
+    return false;
+  }
+
+  const size_t kv_elems = size_t(n_pos) * geom.nkv * geom.hd;
+  const size_t kv_min_bytes = slot.kv8
+      ? size_t(slot.kv_cap) * geom.nkv * geom.hd +
+            size_t(n_pos) * geom.nkv * (geom.hd / 32u) * sizeof(uint16_t)
+      : kv_elems * sizeof(uint16_t);
+  for (const auto& sq : entry.qsa) {
+    if (sq.lid >= geom.nL || !geom.is_attn[sq.lid]) {
+      set_err(out_err, "cached MHSP QSA layer_id mismatches loaded Qwen4 pack");
+      return false;
+    }
+    const Qwen4LayerView& lv = slot.layers[sq.lid];
+    if (!lv.Kc || !lv.Vc || lv.Kc_bytes < kv_min_bytes || lv.Vc_bytes < kv_min_bytes) {
+      set_err(out_err, "target Qwen4 Kc/Vc buffer is null or too small");
+      return false;
+    }
+    if (!lv.rawk || lv.rawk_bytes < sq.rawk_bf16.size() * sizeof(uint16_t)) {
+      set_err(out_err, "target Qwen4 rawk buffer is null or too small");
+      return false;
+    }
+    if (!lv.bk || lv.bk_bytes < sq.bk_f32.size() * sizeof(float)) {
+      set_err(out_err, "target Qwen4 bk buffer is null or too small");
+      return false;
+    }
+  }
+  for (const auto& sg : entry.gdn) {
+    if (sg.lid >= geom.nL || geom.is_attn[sg.lid]) {
+      set_err(out_err, "cached MHSP GDN layer_id mismatches loaded Qwen4 pack");
+      return false;
+    }
+    const Qwen4LayerView& lv = slot.layers[sg.lid];
+    if (!lv.S || lv.S_bytes < sg.state_f32.size() * sizeof(float) ||
+        !lv.convh || lv.convh_bytes < 2u * sg.conv_f32.size() * sizeof(float)) {
+      set_err(out_err, "target Qwen4 GDN S or convh buffer is null or too small");
+      return false;
+    }
+  }
+
+  // Phase 2: Atomic parallel memcpy commit into target slot buffers (disjoint layers).
+  parallel_for_items(entry.qsa.size(), [&](size_t idx) {
+    const auto& sq = entry.qsa[idx];
+    const Qwen4LayerView& lv = slot.layers[sq.lid];
+    if (slot.kv8) {
+      const size_t stride_bytes = size_t(slot.kv_cap) * geom.nkv * geom.hd;
+      std::memcpy(lv.Kc, sq.k_q8.data(), sq.k_q8.size());
+      std::memcpy(static_cast<uint8_t*>(lv.Kc) + stride_bytes,
+                  sq.k_scales.data(), sq.k_scales.size() * sizeof(uint16_t));
+      std::memcpy(lv.Vc, sq.v_q8.data(), sq.v_q8.size());
+      std::memcpy(static_cast<uint8_t*>(lv.Vc) + stride_bytes,
+                  sq.v_scales.data(), sq.v_scales.size() * sizeof(uint16_t));
+    } else {
+      std::memcpy(lv.Kc, sq.k_bf16.data(), sq.k_bf16.size() * sizeof(uint16_t));
+      std::memcpy(lv.Vc, sq.v_bf16.data(), sq.v_bf16.size() * sizeof(uint16_t));
+    }
+    std::memcpy(lv.rawk, sq.rawk_bf16.data(), sq.rawk_bf16.size() * sizeof(uint16_t));
+    if (!sq.bk_f32.empty()) {
+      std::memcpy(lv.bk, sq.bk_f32.data(), sq.bk_f32.size() * sizeof(float));
+    }
+    const size_t bk_used_bytes = sq.bk_f32.size() * sizeof(float);
+    if (lv.bk_bytes > bk_used_bytes) {
+      const size_t pad_bytes = std::min<size_t>(
+          lv.bk_bytes - bk_used_bytes, size_t(128u) * geom.ihd * sizeof(float));
+      std::memset(reinterpret_cast<uint8_t*>(lv.bk) + bk_used_bytes, 0, pad_bytes);
+    }
+  });
+
+  parallel_for_items(entry.gdn.size(), [&](size_t idx) {
+    const auto& sg = entry.gdn[idx];
+    const Qwen4LayerView& lv = slot.layers[sg.lid];
+    std::memcpy(lv.S, sg.state_f32.data(), sg.state_f32.size() * sizeof(float));
+    std::memcpy(lv.convh, sg.conv_f32.data(), sg.conv_f32.size() * sizeof(float));
+    std::memset(lv.convh + sg.conv_f32.size(), 0, sg.conv_f32.size() * sizeof(float));
+  });
+
+  std::memcpy(ple_view.plehist, entry.ple_conv_f32.data(), ple_elems * sizeof(float));
+  std::memset(ple_view.plehist + ple_elems, 0, ple_elems * sizeof(float));
+
+  if (slot.h_last_row) {
+    std::memcpy(slot.h_last_row, entry.h_last_row_f32.data(), nextn_elems * sizeof(float));
+  }
+
+  if (out_info) {
+    out_info->version = entry.version;
+    out_info->n_pos = n_pos;
+    out_info->populated_qsa = uint32_t(entry.qsa.size());
+    out_info->populated_gdn = uint32_t(entry.gdn.size());
+    out_info->mtp_present = entry.mtp_present;
+    out_info->tok_hist = entry.tok_hist;
+  }
+  return true;
+}
+
+bool build_hydrated_entry(const Qwen4Geometry& geom,
+                          bool kv8,
+                          const uint8_t* wire,
+                          size_t wire_len,
+                          uint32_t pos_offset,
+                          size_t suffix_len,
+                          std::shared_ptr<HydratedQwen4CacheEntry>* out_entry,
+                          std::string* out_err) {
+  if (!wire || wire_len == 0) {
+    set_err(out_err, "empty MongrelKV payload");
+    return false;
+  }
+  const mk_format_t fmt = mk_detect_format(wire, wire_len);
+  if (fmt == MK_FORMAT_MKKV) {
+    if (!validate_mkkv_wire_fail_closed(wire, wire_len, out_err)) return false;
+    set_err(out_err, "unsupported architecture: MKKV sparse pages are not supported on Qwen4 (expected MHSP)");
+    return false;
+  }
+  if (fmt == MK_FORMAT_CHSP) {
+    if (!validate_chsp_wire_fail_closed(wire, wire_len, out_err)) return false;
+    set_err(out_err, "unsupported architecture: CHSP pages are not supported on Qwen4 (expected MHSP)");
+    return false;
+  }
+  if (fmt != MK_FORMAT_MHSP) {
+    set_err(out_err, "unknown or malformed MongrelKV page magic");
+    return false;
+  }
+  if (pos_offset != 0u) {
+    set_err(out_err, "non-zero pos_offset is unsupported for MHSP hybrid recurrent-state pages");
+    return false;
+  }
+
+  MhspGuard mg;
+  const mk_status_t st = mk_mhsp_decode(wire, wire_len, &mg.page);
+  if (st != MK_OK) {
+    set_err(out_err, std::string("invalid MHSP payload: ") + mk_status_str(st));
+    return false;
+  }
+  mg.valid = true;
+
+  const mk_mhsp_header_t& hdr = mg.page.header;
+  const uint32_t n_pos = mg.page.envelope.n_pos;
+  if (geom.nL == 0 || geom.is_attn.size() != geom.nL || geom.is_ple.size() != geom.nL) {
+    set_err(out_err, "Qwen4 slot geometry or view vector size mismatch");
+    return false;
+  }
+  if (hdr.hidden != geom.H || hdr.hc != geom.HC || hdr.n_layers != geom.nL ||
+      hdr.vocab != geom.vocab || hdr.n_kv_heads != geom.nkv || hdr.head_dim != geom.hd ||
+      hdr.idx_hd != geom.ihd || hdr.idx_kpool != geom.ratio || hdr.gdn_nk != geom.nk ||
+      hdr.gdn_nv != geom.nv || hdr.gdn_dk != geom.dk || hdr.gdn_dv != geom.dv ||
+      hdr.gdn_dconv != geom.dconv || hdr.ple_conv_k != geom.ple_conv_k ||
+      hdr.ple_ngram != geom.ple_ngram) {
+    set_err(out_err, "MHSP header geometry mismatches loaded Qwen4 pack");
+    return false;
+  }
+  if (n_pos == 0 || geom.cap < 9u || size_t(n_pos) > size_t(geom.cap) - 9u ||
+      suffix_len > size_t(geom.cap) - 9u - size_t(n_pos)) {
+    set_err(out_err, "MHSP n_pos + prompt suffix exceeds serving context capacity");
+    return false;
+  }
+
+  int model_ple_idx = -1;
+  uint32_t model_qsa = 0, model_gdn = 0;
+  for (uint32_t i = 0; i < geom.nL; ++i) {
+    if (geom.is_attn[i]) model_qsa++;
+    else model_gdn++;
+    if (geom.is_ple[i]) {
+      if (model_ple_idx >= 0) {
+        set_err(out_err, "Qwen4 geometry declares multiple PLE layers; MHSP supports a single ple_index");
+        return false;
+      }
+      model_ple_idx = int(i);
+    }
+  }
+  if (model_qsa != hdr.n_qsa || model_gdn != hdr.n_gdn) {
+    set_err(out_err, "MHSP QSA/GDN layer counts mismatch loaded Qwen4 pack");
+    return false;
+  }
+  if (model_ple_idx < 0 || uint32_t(model_ple_idx) != hdr.ple_index) {
+    set_err(out_err, "MHSP ple_index mismatches loaded Qwen4 pack PLE layer");
+    return false;
+  }
+
+  if (!mg.page.tok_hist || mg.page.tok_hist_len != n_pos) {
+    set_err(out_err, "MHSP missing tok_hist");
+    return false;
+  }
+  auto entry = std::make_shared<HydratedQwen4CacheEntry>();
+  entry->version = mg.page.envelope.version;
+  entry->n_pos = n_pos;
+  entry->ple_index = hdr.ple_index;
+  entry->kv8 = kv8;
+  entry->tok_hist.resize(n_pos);
+  for (uint32_t i = 0; i < n_pos; ++i) {
+    const int32_t tid = mg.page.tok_hist[i];
+    if (tid < 0 || uint32_t(tid) >= geom.vocab) {
+      set_err(out_err, "MHSP tok_hist contains token ID outside model vocabulary");
+      return false;
+    }
+    entry->tok_hist[i] = uint32_t(tid);
+  }
+
+  const size_t ple_hist_rows = size_t(geom.ple_conv_k - 1u) * geom.ple_ngram;
+  const size_t ple_elems = ple_hist_rows * geom.HC * geom.H;
+  if (!mg.page.ple_conv || mg.page.ple_conv_len != ple_elems || !all_finite(mg.page.ple_conv, ple_elems)) {
+    set_err(out_err, "MHSP ple_conv missing, wrong size, or non-finite");
+    return false;
+  }
+  entry->ple_conv_f32.assign(mg.page.ple_conv, mg.page.ple_conv + ple_elems);
+
+  const size_t nextn_elems = size_t(geom.HC) * geom.H;
+  if (!mg.page.last_h_nextn || mg.page.last_h_nextn_len != nextn_elems ||
+      !all_finite(mg.page.last_h_nextn, nextn_elems)) {
+    set_err(out_err, "MHSP last_h_nextn missing, wrong size, or non-finite");
+    return false;
+  }
+  entry->h_last_row_f32.assign(mg.page.last_h_nextn, mg.page.last_h_nextn + nextn_elems);
+
+  struct QsaTask {
+    size_t row_idx = 0;
+    uint32_t lid = 0;
+    uint32_t expected_pool = 0;
+  };
+  struct GdnTask {
+    size_t row_idx = 0;
+    uint32_t lid = 0;
+  };
+  std::vector<QsaTask> qsa_tasks;
+  std::vector<GdnTask> gdn_tasks;
+  std::vector<uint8_t> seen(geom.nL, 0u);
+  bool mtp_present = false;
+
+  const size_t gdn_c = size_t(2u) * geom.nk * geom.dk + size_t(geom.nv) * geom.dv;
+  const size_t gdn_conv_elems = size_t(geom.dconv - 1u) * gdn_c;
+  const size_t gdn_state_elems = size_t(geom.nv) * geom.dv * geom.dk;
+
+  for (size_t i = 0; i < mg.page.n_layer_rows; ++i) {
+    const mk_mhsp_layer_t& ml = mg.page.layers[i];
+    const uint8_t ltype = ml.row.layer_type;
+    if (ltype == MK_MHSP_LAYER_TYPE_MTP) {
+      mtp_present = (ml.k_bytes != nullptr);
+      continue;
+    }
+    const uint32_t lid = ml.row.layer_id;
+    if (lid >= geom.nL || seen[lid]) {
+      set_err(out_err, "MHSP layer_id out of range or duplicated");
+      return false;
+    }
+    seen[lid] = 1u;
+    if (ltype == MK_MHSP_LAYER_TYPE_QSA) {
+      if (!geom.is_attn[lid]) {
+        set_err(out_err, "MHSP QSA row targets a non-attention GDN layer");
+        return false;
+      }
+      if (!ml.k_bytes || !ml.v_bytes || !ml.indexer_ring ||
+          ml.indexer_ring_len != MK_MHSP_INDEXER_RING_ENTRIES * geom.ihd) {
+        set_err(out_err, "MHSP QSA layer is missing required KV or indexer state");
+        return false;
+      }
+      const uint32_t expected_pool = n_pos / geom.ratio;
+      if (ml.row.pool_stride != geom.ratio || ml.row.n_pool != expected_pool ||
+          ml.indexer_pooled_len != size_t(expected_pool) * geom.ihd ||
+          (expected_pool > 0 && !ml.indexer_pooled_keys)) {
+        set_err(out_err, "MHSP QSA indexer pool_stride or n_pool mismatches Qwen4 pack");
+        return false;
+      }
+      qsa_tasks.push_back(QsaTask{i, lid, expected_pool});
+    } else if (ltype == MK_MHSP_LAYER_TYPE_GDN) {
+      if (geom.is_attn[lid]) {
+        set_err(out_err, "MHSP GDN row targets a QSA attention layer");
+        return false;
+      }
+      if (!ml.gdn_conv_state || !ml.gdn_state ||
+          ml.gdn_conv_len != gdn_conv_elems || ml.gdn_state_len != gdn_state_elems) {
+        set_err(out_err, "MHSP GDN layer is missing required conv_state or recurrent state");
+        return false;
+      }
+      gdn_tasks.push_back(GdnTask{i, lid});
+    } else {
+      set_err(out_err, "unsupported MHSP layer_type");
+      return false;
+    }
+  }
+  for (uint32_t i = 0; i < geom.nL; ++i) {
+    if (!seen[i]) {
+      set_err(out_err, "MHSP page does not populate every layer of the loaded Qwen4 pack");
+      return false;
+    }
+  }
+  entry->mtp_present = mtp_present;
+  entry->qsa.resize(qsa_tasks.size());
+  entry->gdn.resize(gdn_tasks.size());
+
+  std::vector<std::string> qsa_errs(qsa_tasks.size());
+  std::atomic<bool> qsa_failed{false};
+  parallel_for_items(qsa_tasks.size(), [&](size_t idx) {
+    if (qsa_failed.load(std::memory_order_relaxed)) return;
+    const QsaTask& task = qsa_tasks[idx];
+    const mk_mhsp_layer_t& ml = mg.page.layers[task.row_idx];
+    auto& sq = entry->qsa[idx];
+    std::string local_err;
+    sq.lid = task.lid;
+    sq.n_pool = task.expected_pool;
+
+    bool kv_ok = false;
+    if (kv8) {
+      kv_ok = pack_wire_kv_to_kv8(ml.k_bytes, ml.kv_bytes_len, hdr.kv_type, n_pos, geom.nkv,
+                                  geom.hd, false, sq.k_q8, sq.k_scales, &local_err) &&
+              pack_wire_kv_to_kv8(ml.v_bytes, ml.kv_bytes_len, hdr.kv_type, n_pos, geom.nkv,
+                                  geom.hd, true, sq.v_q8, sq.v_scales, &local_err);
+    } else {
+      kv_ok = pack_wire_kv_to_bf16(ml.k_bytes, ml.kv_bytes_len, hdr.kv_type, n_pos, geom.nkv,
+                                   geom.hd, false, sq.k_bf16, &local_err) &&
+              pack_wire_kv_to_bf16(ml.v_bytes, ml.kv_bytes_len, hdr.kv_type, n_pos, geom.nkv,
+                                   geom.hd, true, sq.v_bf16, &local_err);
+    }
+    if (!kv_ok) {
+      qsa_errs[idx] = std::move(local_err);
+      qsa_failed.store(true, std::memory_order_relaxed);
+      return;
+    }
+
+    sq.rawk_bf16.assign(size_t(n_pos) * geom.ihd, 0u);
+    const uint32_t ring_start = n_pos > MK_MHSP_INDEXER_RING_ENTRIES
+        ? (n_pos - uint32_t(MK_MHSP_INDEXER_RING_ENTRIES))
+        : 0u;
+    for (uint32_t p = ring_start; p < n_pos; ++p) {
+      const float* src_r = ml.indexer_ring + size_t(p & 63u) * geom.ihd;
+      uint16_t* dst_r = sq.rawk_bf16.data() + size_t(p) * geom.ihd;
+      for (uint32_t d = 0; d < geom.ihd; ++d) {
+        if (mk_f32_to_bf16_finite(src_r[d], &dst_r[d]) != MK_OK) {
+          qsa_errs[idx] = "non-finite value or BF16 overflow in MHSP indexer ring";
+          qsa_failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+      }
+    }
+
+    if (task.expected_pool > 0) {
+      const size_t bk_elems = size_t(task.expected_pool) * geom.ihd;
+      if (!all_finite(ml.indexer_pooled_keys, bk_elems)) {
+        qsa_errs[idx] = "non-finite value in MHSP pooled indexer keys";
+        qsa_failed.store(true, std::memory_order_relaxed);
+        return;
+      }
+      sq.bk_f32.assign(ml.indexer_pooled_keys, ml.indexer_pooled_keys + bk_elems);
+    }
+  });
+  if (qsa_failed.load(std::memory_order_relaxed)) {
+    for (const auto& e : qsa_errs) {
+      if (!e.empty()) {
+        set_err(out_err, e);
+        break;
+      }
+    }
+    return false;
+  }
+
+  std::atomic<bool> gdn_failed{false};
+  parallel_for_items(gdn_tasks.size(), [&](size_t idx) {
+    if (gdn_failed.load(std::memory_order_relaxed)) return;
+    const GdnTask& task = gdn_tasks[idx];
+    const mk_mhsp_layer_t& ml = mg.page.layers[task.row_idx];
+    if (!all_finite(ml.gdn_conv_state, gdn_conv_elems) ||
+        !all_finite(ml.gdn_state, gdn_state_elems)) {
+      gdn_failed.store(true, std::memory_order_relaxed);
+      return;
+    }
+    auto& sg = entry->gdn[idx];
+    sg.lid = task.lid;
+    sg.conv_f32.assign(ml.gdn_conv_state, ml.gdn_conv_state + gdn_conv_elems);
+    sg.state_f32.assign(ml.gdn_state, ml.gdn_state + gdn_state_elems);
+  });
+  if (gdn_failed.load(std::memory_order_relaxed)) {
+    set_err(out_err, "non-finite value in MHSP GDN conv_state or recurrent state");
+    return false;
+  }
+
+  size_t bytes = entry->tok_hist.size() * sizeof(uint32_t) +
+                 entry->ple_conv_f32.size() * sizeof(float) +
+                 entry->h_last_row_f32.size() * sizeof(float);
+  for (const auto& sq : entry->qsa) {
+    bytes += sq.k_bf16.size() * sizeof(uint16_t) + sq.v_bf16.size() * sizeof(uint16_t) +
+             sq.k_q8.size() + sq.k_scales.size() * sizeof(uint16_t) +
+             sq.v_q8.size() + sq.v_scales.size() * sizeof(uint16_t) +
+             sq.rawk_bf16.size() * sizeof(uint16_t) + sq.bk_f32.size() * sizeof(float);
+  }
+  for (const auto& sg : entry->gdn) {
+    bytes += sg.conv_f32.size() * sizeof(float) + sg.state_f32.size() * sizeof(float);
+  }
+  entry->total_bytes = std::max<size_t>(1u, bytes);
+  *out_entry = std::move(entry);
+  return true;
+}
+#endif  // DANKATTN_HAS_MONGRELKV
+
 }  // namespace
+
+std::string hex_key_32(const std::array<uint8_t, 32>& key) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out(64u, '0');
+  for (size_t i = 0; i < 32u; ++i) {
+    out[i * 2u] = kHex[key[i] >> 4u];
+    out[i * 2u + 1u] = kHex[key[i] & 0x0Fu];
+  }
+  return out;
+}
+
+void warmup_mongrelkv() {
+  (void)HydratedQwen4Cache::default_cache();
+}
+
+HydratedQwen4Cache::HydratedQwen4Cache(size_t max_bytes, size_t max_entries)
+    : max_bytes_(max_bytes), max_entries_(max_entries) {}
+
+HydratedQwen4Cache::~HydratedQwen4Cache() = default;
+
+HydratedQwen4Cache& HydratedQwen4Cache::default_cache() {
+  static HydratedQwen4Cache instance(
+      env_size_or("DANKATTN_MONGREL_KV_CACHE_MB", kDefaultMaxBytes, 1024ull * 1024ull),
+      env_size_or("DANKATTN_MONGREL_KV_CACHE_ENTRIES", kDefaultMaxEntries, 1u));
+  return instance;
+}
+
+void HydratedQwen4Cache::insert_locked(const CacheKey& key,
+                                       std::shared_ptr<const HydratedQwen4CacheEntry> entry,
+                                       size_t bytes) {
+  if (!entry || max_entries_ == 0u || max_bytes_ == 0u || bytes > max_bytes_) return;
+  auto it = index_.find(key);
+  if (it != index_.end()) {
+    total_bytes_ -= it->second->bytes;
+    lru_.erase(it->second);
+    index_.erase(it);
+  }
+  while (!lru_.empty() &&
+         (lru_.size() >= max_entries_ || total_bytes_ + bytes > max_bytes_)) {
+    const auto& back = lru_.back();
+    total_bytes_ -= back.bytes;
+    index_.erase(back.key);
+    lru_.pop_back();
+  }
+  lru_.push_front(LruNode{key, std::move(entry), bytes});
+  index_[key] = lru_.begin();
+  total_bytes_ += bytes;
+}
+
+bool HydratedQwen4Cache::peek_cached_n_pos(const std::array<uint8_t, 32>& key,
+                                           bool kv8,
+                                           const Qwen4Geometry& geom,
+                                           uint32_t* out_n_pos) {
+  if (!out_n_pos) return false;
+  const CacheKey ck{key, geom_signature(geom), kv8};
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = index_.find(ck);
+  if (it == index_.end()) return false;
+  *out_n_pos = it->second->entry->n_pos;
+  return true;
+}
+
+bool HydratedQwen4Cache::restore_cached(const std::array<uint8_t, 32>& key,
+                                        const Qwen4Geometry& geom,
+                                        const Qwen4SlotView& slot,
+                                        uint32_t pos_offset,
+                                        size_t suffix_len,
+                                        HydratedQwen4Info* out_info,
+                                        bool* out_found,
+                                        std::string* out_err) {
+  if (out_found) *out_found = false;
+#if !DANKATTN_HAS_MONGRELKV
+  (void)key;
+  (void)geom;
+  (void)slot;
+  (void)pos_offset;
+  (void)suffix_len;
+  (void)out_info;
+  set_err(out_err, "MongrelKV support was not compiled into this engine binary; rebuild with MONGRELKV_INCLUDE_DIR");
+  return false;
+#else
+  std::shared_ptr<const HydratedQwen4CacheEntry> entry;
+  {
+    const CacheKey ck{key, geom_signature(geom), slot.kv8};
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = index_.find(ck);
+    if (it == index_.end()) {
+      misses_++;
+      return false;
+    }
+    lru_.splice(lru_.begin(), lru_, it->second);
+    hits_++;
+    entry = it->second->entry;
+  }
+  if (out_found) *out_found = true;
+  return validate_and_commit_entry(geom, slot, *entry, pos_offset, suffix_len, out_info, out_err);
+#endif
+}
+
+bool HydratedQwen4Cache::hydrate_and_cache(const std::array<uint8_t, 32>& key,
+                                           const Qwen4Geometry& geom,
+                                           const Qwen4SlotView& slot,
+                                           const uint8_t* wire,
+                                           size_t wire_len,
+                                           uint32_t pos_offset,
+                                           size_t suffix_len,
+                                           HydratedQwen4Info* out_info,
+                                           std::string* out_err) {
+#if !DANKATTN_HAS_MONGRELKV
+  (void)key;
+  (void)geom;
+  (void)slot;
+  (void)wire;
+  (void)wire_len;
+  (void)pos_offset;
+  (void)suffix_len;
+  (void)out_info;
+  set_err(out_err, "MongrelKV support was not compiled into this engine binary; rebuild with MONGRELKV_INCLUDE_DIR");
+  return false;
+#else
+  std::shared_ptr<HydratedQwen4CacheEntry> entry;
+  if (!build_hydrated_entry(geom, slot.kv8, wire, wire_len, pos_offset, suffix_len, &entry, out_err)) {
+    return false;
+  }
+  if (!validate_and_commit_entry(geom, slot, *entry, pos_offset, suffix_len, out_info, out_err)) {
+    return false;
+  }
+  const CacheKey ck{key, geom_signature(geom), slot.kv8};
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    insert_locked(ck, entry, entry->total_bytes);
+  }
+  return true;
+#endif
+}
+
+void HydratedQwen4Cache::clear() {
+  std::lock_guard<std::mutex> lk(mu_);
+  lru_.clear();
+  index_.clear();
+  total_bytes_ = 0u;
+}
+
+size_t HydratedQwen4Cache::entry_count() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return lru_.size();
+}
+
+size_t HydratedQwen4Cache::total_bytes() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return total_bytes_;
+}
+
+uint64_t HydratedQwen4Cache::hits() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return hits_;
+}
+
+uint64_t HydratedQwen4Cache::misses() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return misses_;
+}
 
 bool peek_mhsp_n_pos(const uint8_t* wire,
                      size_t wire_len,
