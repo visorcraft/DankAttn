@@ -57,6 +57,10 @@ try:
         _read_confined_leaf,
         parse_strict_json_object,
     )
+    try:
+        from mongrelkv.security import resolve_max_blob_bytes as _resolve_max_blob_bytes
+    except ImportError:
+        _resolve_max_blob_bytes = None
 
     HAS_MONGRELKV = True
 except ImportError:
@@ -85,7 +89,8 @@ except ImportError:
     verify_local_model_base_fingerprint = None
     verify_page_security = None
     MAX_MANIFEST_BYTES = 4 * 1024 * 1024
-    MAX_MONGREL_KV_BLOB_BYTES = 256 * 1024 * 1024
+    MAX_MONGREL_KV_BLOB_BYTES = 1024 * 1024 * 1024
+    _resolve_max_blob_bytes = None
     _normalize_hex_digest = None
     _open_confined_parent_dirfd = None
     _parse_expected_crc32 = None
@@ -1318,15 +1323,20 @@ def _load_confined_verified_page_and_raw_bytes(
 
     parent_fd, leaf, resolved = _open_confined_parent_dirfd(allowed_dir, page_ref)
     try:
+        max_blob = (
+            int(_resolve_max_blob_bytes())
+            if callable(_resolve_max_blob_bytes)
+            else int(MAX_MONGREL_KV_BLOB_BYTES)
+        )
         raw_blob = _read_confined_leaf(
-            parent_fd, leaf, MAX_MONGREL_KV_BLOB_BYTES, page_ref, optional=False
+            parent_fd, leaf, max_blob, page_ref, optional=False
         )
         assert raw_blob is not None
         stem = Path(leaf).stem
         raw_sidecar_bytes = _read_confined_leaf(
             parent_fd,
             f"{stem}.raw",
-            MAX_MONGREL_KV_BLOB_BYTES,
+            max_blob,
             f"{stem}.raw",
             optional=True,
         )

@@ -241,7 +241,7 @@ inline constexpr uint32_t MAX_PRED = 262144u;
 inline constexpr uint32_t MAX_MASK_IDS = 1u << 20;   // 1M vocab IDs
 inline constexpr uint32_t MAX_SPEC_MASKS = 64u;
 inline constexpr uint32_t MAX_OPBM_BYTES = 256u << 20;  // bound aggregate storage for a batched mask reply
-inline constexpr uint32_t MAX_MONGREL_KV_BYTES = 256u << 20;  // 256 MiB ceiling matching MongrelKV spec
+inline constexpr uint32_t MAX_MONGREL_KV_BYTES = 1024u << 20;  // 1 GiB default ceiling matching MongrelKV spec
 
 inline bool read_minds_ext(MindsExt& ext, FILE* in) {
   constexpr uint32_t v1_bytes = 24u, v2_bytes = 32u;  // fixed fields including n_seeds
