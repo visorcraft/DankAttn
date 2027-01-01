@@ -1049,6 +1049,17 @@ class EngineProc:
                 cb.reject()
             raise
 
+    def has_cached_mongrel_kv_key(self, key: str | None) -> bool:
+        """Return True if the engine's hydrated cache is believed to hold `key`."""
+        if not key:
+            return False
+        try:
+            norm_key, _ = self._normalize_mk_cache_key(key)
+        except ValueError:
+            return False
+        with self.streams_lock:
+            return bool(self._mk_cached_keys and norm_key in self._mk_cached_keys)
+
     @staticmethod
     def _normalize_mk_cache_key(key):
         if key is None:
@@ -1106,9 +1117,15 @@ class EngineProc:
         pred_arg = list(prediction) if prediction else None
         mk_pair = None
         mk_key_hex = None
+        mk_wire_loader = None
         if mongrel_kv is not None:
             spec = False
-            if len(mongrel_kv) == 3:
+            if len(mongrel_kv) == 4:
+                pos_off, wire_bytes, tuple_key, mk_wire_loader = mongrel_kv
+                mk_pair = (pos_off, wire_bytes)
+                if mongrel_kv_key is None:
+                    mongrel_kv_key = tuple_key
+            elif len(mongrel_kv) == 3:
                 pos_off, wire_bytes, tuple_key = mongrel_kv
                 mk_pair = (pos_off, wire_bytes)
                 if mongrel_kv_key is None:
@@ -1120,6 +1137,8 @@ class EngineProc:
         if mk_key_hex is not None:
             with self.streams_lock:
                 mk_warm = bool(self._mk_cached_keys and mk_key_hex in self._mk_cached_keys)
+        if mk_pair is not None and not mk_warm and not mk_pair[1] and mk_wire_loader is not None:
+            mk_pair = (mk_pair[0], mk_wire_loader())
         flags_base = (
             (1 if spec else 0)
             | (2 if group else 0)
@@ -1150,12 +1169,17 @@ class EngineProc:
                     mongrel_kv_send_payload=False,
                 )
                 retry_ids = list(ids)
-                mk_retry_builder = lambda: self._pack(
-                    rid, retry_ids, max_new, pack_flags, stops, temp, top_p, top_k, seed,
-                    group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, pen_arg, pred_arg,
-                    lora_id=lora_id, mongrel_kv=mk_pair, mongrel_kv_key=mk_key_hex,
-                    mongrel_kv_send_payload=True,
-                )
+                def _build_mk_retry_pkt():
+                    retry_pair = mk_pair
+                    if retry_pair is not None and not retry_pair[1] and mk_wire_loader is not None:
+                        retry_pair = (retry_pair[0], mk_wire_loader())
+                    return self._pack(
+                        rid, retry_ids, max_new, pack_flags, stops, temp, top_p, top_k, seed,
+                        group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, pen_arg, pred_arg,
+                        lora_id=lora_id, mongrel_kv=retry_pair, mongrel_kv_key=mk_key_hex,
+                        mongrel_kv_send_payload=True,
+                    )
+                mk_retry_builder = _build_mk_retry_pkt
             else:
                 req = self._pack(
                     rid, ids, max_new, pack_flags, stops, temp, top_p, top_k, seed,
@@ -2285,11 +2309,21 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
                     is_chat=False,
                     page_store=getattr(app.state, "mongrel_kv_page_store", None),
                     tenant_header=request.headers.get("X-Tenant-Id"),
+                    hydrated_key_checker=getattr(eng, "has_cached_mongrel_kv_key", None),
                 )
             except MongrelKVRequestError as exc:
                 return bad_request(str(exc))
             if prepared_mk is not None:
-                mk_arg = (prepared_mk.pos_offset, prepared_mk.wire_bytes)
+                mk_arg = (
+                    (
+                        prepared_mk.pos_offset,
+                        prepared_mk.wire_bytes,
+                        prepared_mk.page_sha256,
+                        prepared_mk.wire_loader,
+                    )
+                    if prepared_mk.wire_loader is not None
+                    else (prepared_mk.pos_offset, prepared_mk.wire_bytes)
+                )
                 mk_key = prepared_mk.page_sha256
 
         try:

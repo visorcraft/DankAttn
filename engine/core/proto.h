@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -242,6 +243,33 @@ inline constexpr uint32_t MAX_MASK_IDS = 1u << 20;   // 1M vocab IDs
 inline constexpr uint32_t MAX_SPEC_MASKS = 64u;
 inline constexpr uint32_t MAX_OPBM_BYTES = 256u << 20;  // bound aggregate storage for a batched mask reply
 inline constexpr uint32_t MAX_MONGREL_KV_BYTES = 1024u << 20;  // 1 GiB default ceiling matching MongrelKV spec
+
+// Resolve effective OPUS MongrelKV blob ceiling from MONGRELKV_MAX_BLOB_BYTES (fail-closed on invalid values).
+// Accepts the full configurable range 1..=(1 TiB), clamping per-packet OPUS framing to UINT32_MAX.
+inline bool resolve_max_mongrel_kv_bytes(uint32_t* out_limit) {
+  if (!out_limit) return false;
+  constexpr unsigned long long kHardMaxConfigurable = 1ull << 40;
+  const char* raw = std::getenv("MONGRELKV_MAX_BLOB_BYTES");
+  if (!raw || !*raw) {
+    *out_limit = MAX_MONGREL_KV_BYTES;
+    return true;
+  }
+  while (*raw == ' ' || *raw == '\t' || *raw == '\n' || *raw == '\r') ++raw;
+  if (*raw < '0' || *raw > '9') return false;
+  unsigned long long val = 0ull;
+  while (*raw >= '0' && *raw <= '9') {
+    const unsigned long long digit = static_cast<unsigned long long>(*raw - '0');
+    if (val > (kHardMaxConfigurable - digit) / 10ull) return false;
+    val = val * 10ull + digit;
+    ++raw;
+  }
+  while (*raw == ' ' || *raw == '\t' || *raw == '\n' || *raw == '\r') ++raw;
+  if (*raw != '\0' || val == 0ull || val > kHardMaxConfigurable) return false;
+  *out_limit = val > static_cast<unsigned long long>(UINT32_MAX)
+                   ? UINT32_MAX
+                   : static_cast<uint32_t>(val);
+  return true;
+}
 
 inline bool read_minds_ext(MindsExt& ext, FILE* in) {
   constexpr uint32_t v1_bytes = 24u, v2_bytes = 32u;  // fixed fields including n_seeds
@@ -479,7 +507,9 @@ inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
   }
   if (out_req.flags & FLAG_MONGREL_KV) {
     uint32_t mh[2] = {0, 0};  // pos_offset, payload_bytes
-    if (!rd(mh, 8, in) || mh[1] > MAX_MONGREL_KV_BYTES) return PacketKind::Eof;
+    uint32_t max_mk_bytes = MAX_MONGREL_KV_BYTES;
+    if (!resolve_max_mongrel_kv_bytes(&max_mk_bytes)) return PacketKind::Eof;
+    if (!rd(mh, 8, in) || mh[1] > max_mk_bytes) return PacketKind::Eof;
     out_req.mongrel_kv = {};
     out_req.mongrel_kv.pos_offset = mh[0];
     if (out_req.flags & FLAG_MONGREL_KV_CACHE_KEY) {

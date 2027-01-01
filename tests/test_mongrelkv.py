@@ -2041,6 +2041,339 @@ class TestDankAttnMongrelKV(unittest.TestCase):
         self.assertIn("if (q.flags & FLAG_MONGREL_KV) return !mongrel_kv_fits_loan(q);", serve_inc)
         self.assertIn("warmup_mongrelkv()", serve_inc)
 
+    def test_decoded_cap_hints_scope8_mla9_fwht_and_stat_fast_path(self) -> None:
+        """Verify MONGRELKV_MAX_DECODED_BYTES exact-min hints, scope_id=8/9/FWHT wiring, and TOCTOU-safe stat fast path."""
+        import itertools
+        import struct
+        import threading
+        import time
+        from collections import OrderedDict
+        from types import SimpleNamespace
+        import numpy as np
+        import mongrelkv as mk
+        import mongrel_kv_bridge as mkb
+        import engine_frontend as ef
+
+        rng = np.random.default_rng(4242)
+
+        # 1. MONGRELKV_MAX_BLOB_BYTES & MONGRELKV_MAX_DECODED_BYTES env overrides + exact-min ceiling hints
+        self.assertEqual(mkb.resolve_max_blob_bytes(), 1024 * 1024 * 1024)
+        self.assertEqual(mkb.resolve_max_decoded_bytes(), 4 * 1024 * 1024 * 1024)
+        with patch.dict(os.environ, {"MONGRELKV_MAX_DECODED_BYTES": "not-an-int"}):
+            with self.assertRaises(mk.MongrelKVValidationError):
+                mkb.resolve_max_decoded_bytes()
+
+        # 2. scope_id=8 (generic_global), scope_id=9 (generic_mla), and FWHT (4..7) wiring
+        g8_blob = mk.encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=4,
+            layers_kv={
+                5: (
+                    rng.standard_normal((4, 2, 64)).astype(np.float32),
+                    rng.standard_normal((4, 2, 64)).astype(np.float32),
+                ),
+                11: (
+                    rng.standard_normal((4, 2, 64)).astype(np.float32),
+                    rng.standard_normal((4, 2, 64)).astype(np.float32),
+                ),
+            },
+            layer_quants={
+                5: mk.KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+                11: mk.KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+            },
+            n_kv_heads=2,
+        )
+        g8_meta = mkb.inspect_mkkv_wire_metadata(g8_blob)
+        self.assertEqual(g8_meta["scope"], "generic_global")
+        self.assertEqual(g8_meta["scope_id"], 8)
+        self.assertFalse(g8_meta["is_mla"])
+        self.assertTrue(g8_meta["has_fwht"])
+        self.assertEqual(g8_meta["layer_ids"], (5, 11))
+        self.assertEqual(
+            g8_meta["layer_quants"],
+            ("k_int8_v_int4_g32_fwht", "k_int4_v_int4_g32_fwht"),
+        )
+        with self.assertRaises(mkb.MongrelKVRequestError):
+            mkb.inspect_mkkv_wire_metadata(g8_blob, allow_kv_int4_fwht=False)
+
+        # Exact decoded minimum for g8_blob: 2 layers * 4 tok * 2 heads * 64 dim * 2 planes * 4 bytes = 8192 bytes
+        exp_g8_decoded = 2 * 4 * 2 * 64 * 2 * 4
+        with patch.dict(os.environ, {"MONGRELKV_MAX_DECODED_BYTES": str(exp_g8_decoded - 1)}):
+            with self.assertRaises(mkb.MongrelKVRequestError) as ctx:
+                mkb.inspect_mkkv_wire_metadata(g8_blob)
+            self.assertIn(f"MONGRELKV_MAX_DECODED_BYTES to at least {exp_g8_decoded}", str(ctx.exception))
+        with patch.dict(os.environ, {"MONGRELKV_MAX_DECODED_BYTES": str(exp_g8_decoded)}):
+            self.assertEqual(mkb.inspect_mkkv_wire_metadata(g8_blob)["scope_id"], 8)
+
+        # scope_id=9 (generic_mla) with MLA FWHT B512 (head_dim=576)
+        mla9_blob = mk.encode_mkkv_v2(
+            scope="generic_mla",
+            n_tokens=2,
+            layers_kv={
+                0: (rng.standard_normal((2, 1, 576)).astype(np.float32), None),
+            },
+            layer_quants={0: mk.KvQuantKind.MLA_INT4_G32_FWHT_B512},
+            n_kv_heads=1,
+        )
+        mla9_meta = mkb.inspect_mkkv_wire_metadata(mla9_blob)
+        self.assertEqual(mla9_meta["scope"], "generic_mla")
+        self.assertEqual(mla9_meta["scope_id"], 9)
+        self.assertTrue(mla9_meta["is_mla"])
+        self.assertTrue(mla9_meta["has_fwht"])
+        with self.assertRaises(mkb.MongrelKVRequestError):
+            mkb.inspect_mkkv_wire_metadata(mla9_blob, allow_mla_int4_fwht=False)
+
+        # Exact decoded minimum for MLA9 (1 plane!): 1 * 2 * 1 * 576 * 1 * 4 = 4608 bytes
+        exp_mla9_decoded = 2 * 576 * 4
+        with patch.dict(os.environ, {"MONGRELKV_MAX_DECODED_BYTES": str(exp_mla9_decoded - 1)}):
+            with self.assertRaises(mkb.MongrelKVRequestError) as ctx:
+                mkb.inspect_mkkv_wire_metadata(mla9_blob)
+            self.assertIn(f"MONGRELKV_MAX_DECODED_BYTES to at least {exp_mla9_decoded}", str(ctx.exception))
+
+        # PageStore.register reports exact MONGRELKV_MAX_BLOB_BYTES minimum hint when cap exceeded
+        with tempfile.TemporaryDirectory() as td:
+            pages = Path(td)
+            pol = mkb.MongrelKVServerPolicy.from_cli(
+                allowed_dir=str(pages),
+                supported_arch="qwen4",
+                pack_dir=None,
+                cap=4096,
+            )
+            store = mkb.MongrelKVPageStore()
+            with patch.dict(os.environ, {"MONGRELKV_MAX_BLOB_BYTES": str(len(g8_blob) - 1)}):
+                with self.assertRaises(mkb.MongrelKVRequestError) as ctx:
+                    store.register(g8_blob, policy=pol)
+                self.assertIn(
+                    f"MONGRELKV_MAX_BLOB_BYTES to at least {len(g8_blob)}",
+                    str(ctx.exception),
+                )
+
+        # 3. TOCTOU-safe stat-verified hydrated-first fast path + lazy wire_loader retry
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pages = root / "pages"
+            pages.mkdir()
+            mhsp_wire = _build_qwen4_mhsp_blob(
+                n_pos=8, quant=HybridRecurrentQuant.INT8_G32
+            )
+            page_path = pages / "warm.mhsp"
+            page_path.write_bytes(mhsp_wire)
+            expected_sha = hashlib.sha256(mhsp_wire).hexdigest()
+
+            pol = mkb.MongrelKVServerPolicy.from_cli(
+                allowed_dir=str(pages),
+                supported_arch="qwen4",
+                pack_dir=None,
+                cap=4096,
+            )
+            mcache = mkb.MongrelKVMetadataCache(immutable_page_cache=False)
+            warm_keys: set[str] = set()
+
+            req_body = {
+                "messages": [{"role": "user", "content": "hi"}],
+                "mongrel_kv": {"page": "warm.mhsp"},
+            }
+
+            # Cold load reads disk, populates path_meta, hydrated_key_checker is False.
+            prep1 = mkb.prepare_mongrel_kv_request(
+                req_body,
+                pol,
+                model_key="qwen4-test",
+                messages=req_body["messages"],
+                num_prompt_tokens=8,
+                is_chat=True,
+                metadata_cache=mcache,
+                hydrated_key_checker=lambda k: k in warm_keys,
+            )
+            self.assertIsNotNone(prep1)
+            self.assertEqual(prep1.page_sha256, expected_sha)
+            self.assertEqual(prep1.wire_bytes, mhsp_wire)
+            self.assertFalse(prep1.stat_fast_path_hit)
+            self.assertIsNone(prep1.wire_loader)
+            self.assertEqual(mcache.stat_fast_path_hits, 0)
+
+            # Still unhydrated -> hydrated-first gate MUST NOT skip disk read!
+            prep_unhydrated = mkb.prepare_mongrel_kv_request(
+                req_body,
+                pol,
+                model_key="qwen4-test",
+                messages=req_body["messages"],
+                num_prompt_tokens=8,
+                is_chat=True,
+                metadata_cache=mcache,
+                hydrated_key_checker=lambda k: k in warm_keys,
+            )
+            self.assertFalse(prep_unhydrated.stat_fast_path_hit)
+            self.assertEqual(mcache.stat_fast_path_hits, 0)
+
+            # Engine caches hydrated key -> warm request takes stat-verified hydrated-first fast path
+            # with ZERO disk content reads and ZERO SHA-256 hashing!
+            warm_keys.add(expected_sha)
+            with patch.object(
+                mkb,
+                "_read_confined_leaf_with_id",
+                side_effect=AssertionError("must not read disk bytes on stat-verified fast hit"),
+            ):
+                prep2 = mkb.prepare_mongrel_kv_request(
+                    req_body,
+                    pol,
+                    model_key="qwen4-test",
+                    messages=req_body["messages"],
+                    num_prompt_tokens=8,
+                    is_chat=True,
+                    metadata_cache=mcache,
+                    hydrated_key_checker=lambda k: k in warm_keys,
+                )
+            self.assertTrue(prep2.stat_fast_path_hit)
+            self.assertEqual(prep2.page_sha256, expected_sha)
+            self.assertEqual(prep2.wire_bytes, b"")
+            self.assertIsNotNone(prep2.wire_loader)
+            self.assertEqual(mcache.stat_fast_path_hits, 1)
+
+            # Lazy wire_loader returns exact verified bytes when invoked (e.g. on MK_CACHE_MISS).
+            self.assertEqual(prep2.wire_loader(), mhsp_wire)
+
+            # Per-request constraint mismatch still fails closed on stat-fast hit.
+            bad_req = {
+                "messages": [{"role": "user", "content": "hi"}],
+                "mongrel_kv": {"page": "warm.mhsp", "expected_sha256": "0" * 64},
+            }
+            with self.assertRaises(mkb.MongrelKVRequestError):
+                mkb.prepare_mongrel_kv_request(
+                    bad_req,
+                    pol,
+                    model_key="qwen4-test",
+                    messages=bad_req["messages"],
+                    num_prompt_tokens=8,
+                    is_chat=True,
+                    metadata_cache=mcache,
+                    hydrated_key_checker=lambda k: k in warm_keys,
+                )
+
+            # ctime change (chmod) MUST evict stale path-meta and re-read from disk!
+            os.chmod(page_path, 0o640)
+            evict_before = mcache.stat_stale_evictions
+            prep3 = mkb.prepare_mongrel_kv_request(
+                req_body,
+                pol,
+                model_key="qwen4-test",
+                messages=req_body["messages"],
+                num_prompt_tokens=8,
+                is_chat=True,
+                metadata_cache=mcache,
+                hydrated_key_checker=lambda k: k in warm_keys,
+            )
+            self.assertFalse(prep3.stat_fast_path_hit)
+            self.assertEqual(mcache.stat_stale_evictions, evict_before + 1)
+
+            # MONGRELKV_STRICT_DISK_REVERIFY=1 bypasses stat-fast; malformed value fails closed.
+            with patch.dict(os.environ, {"MONGRELKV_STRICT_DISK_REVERIFY": "tru"}):
+                with self.assertRaises(mkb.MongrelKVRequestError):
+                    mkb.prepare_mongrel_kv_request(
+                        req_body,
+                        pol,
+                        model_key="qwen4-test",
+                        messages=req_body["messages"],
+                        num_prompt_tokens=8,
+                        is_chat=True,
+                        metadata_cache=mcache,
+                        hydrated_key_checker=lambda k: k in warm_keys,
+                    )
+            with patch.dict(os.environ, {"MONGRELKV_STRICT_DISK_REVERIFY": "1"}):
+                hits_before = mcache.stat_fast_path_hits
+                prep4 = mkb.prepare_mongrel_kv_request(
+                    req_body,
+                    pol,
+                    model_key="qwen4-test",
+                    messages=req_body["messages"],
+                    num_prompt_tokens=8,
+                    is_chat=True,
+                    metadata_cache=mcache,
+                    hydrated_key_checker=lambda k: k in warm_keys,
+                )
+                self.assertFalse(prep4.stat_fast_path_hit)
+                self.assertEqual(mcache.stat_fast_path_hits, hits_before)
+
+            # Symlink replacement fails closed immediately on stat path!
+            outside = root / "outside.mhsp"
+            outside.write_bytes(mhsp_wire)
+            page_path.unlink()
+            page_path.symlink_to(outside)
+            with self.assertRaises(mkb.MongrelKVRequestError):
+                mkb.prepare_mongrel_kv_request(
+                    req_body,
+                    pol,
+                    model_key="qwen4-test",
+                    messages=req_body["messages"],
+                    num_prompt_tokens=8,
+                    is_chat=True,
+                    metadata_cache=mcache,
+                    hydrated_key_checker=lambda k: k in warm_keys,
+                )
+
+            # 4. EngineProc._submit with 4-tuple (stat-fast empty wire_bytes + lazy wire_loader):
+            #    uses key-only frame when warm, and lazily calls wire_loader() on MK_CACHE_MISS!
+            page_path.unlink()
+            page_path.write_bytes(mhsp_wire)
+            loader_calls = [0]
+
+            def _counting_loader() -> bytes:
+                loader_calls[0] += 1
+                return mhsp_wire
+
+            with patch.object(ef.EngineProc, "_supervise", return_value=None):
+                proc = ef.EngineProc(["/bin/false"], default_stops=[1, 2])
+            proc._mk_cached_keys = OrderedDict([(expected_sha, None)])
+            self.assertTrue(proc.has_cached_mongrel_kv_key(expected_sha))
+            self.assertFalse(proc.has_cached_mongrel_kv_key("0" * 64))
+
+            written: list[bytes] = []
+            write_ev = threading.Event()
+
+            class _FakeStdin:
+                def write(self, data: bytes) -> None:
+                    written.append(bytes(data))
+                    write_ev.set()
+                def flush(self) -> None:
+                    return None
+
+            r_fd, w_fd = os.pipe()
+            stdout_r = os.fdopen(r_fd, "rb", buffering=0)
+            stdout_w = os.fdopen(w_fd, "wb", buffering=0)
+            fake_p = type("P", (), {"stdin": _FakeStdin(), "stdout": stdout_r, "pid": 12346, "poll": lambda _s: None})()
+            proc.engine = fake_p
+            proc.state["state"] = "up"
+            demux_t = threading.Thread(target=proc._demux, args=(fake_p,), daemon=True)
+            demux_t.start()
+            try:
+                ev_ok = threading.Event()
+                got_ok: list[Any] = []
+                with patch.object(proc, "ensure_awake", return_value=None):
+                    rid = proc._submit(
+                        [10, 11], 8, False, 0.0, 1.0, 0, 1,
+                        lambda x: (got_ok.append(x), ev_ok.set() if isinstance(x, dict) else None),
+                        mongrel_kv=(0, b"", expected_sha, _counting_loader),
+                    )
+                # Initial send is key-only, so wire_loader was NOT invoked!
+                self.assertEqual(loader_calls[0], 0)
+                # Simulate engine eviction -> MK_CACHE_MISS triggers lazy wire_loader() once!
+                write_ev.clear()
+                err_b = f"MK_CACHE_MISS:{expected_sha}".encode("utf-8")
+                stdout_w.write(struct.pack("<III", rid, 0xFFFFFFFE, len(err_b)) + err_b)
+                stdout_w.flush()
+                self.assertTrue(write_ev.wait(timeout=2.0))
+                self.assertEqual(loader_calls[0], 1)
+                self.assertIn(mhsp_wire, written[-1])
+                stdout_w.write(struct.pack("<II", rid, 15))
+                stdout_w.write(struct.pack("<II6I2f", rid, 0xFFFFFFFF, 0, 2, 1, 0, 0, 0, 1.0, 2.0))
+                stdout_w.flush()
+                self.assertTrue(ev_ok.wait(timeout=2.0))
+                self.assertEqual(got_ok[0], 15)
+            finally:
+                stdout_w.close()
+                demux_t.join(timeout=2.0)
+                stdout_r.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -345,14 +345,141 @@ bool pack_wire_kv_to_kv8(const uint8_t* wire,
   return false;
 }
 
-bool validate_mkkv_wire_fail_closed(const uint8_t* wire, size_t wire_len, std::string* out_err) {
+inline uint16_t read_u16_le(const uint8_t* p) {
+  return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8u);
+}
+
+inline uint32_t read_u32_le(const uint8_t* p) {
+  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8u) |
+         (static_cast<uint32_t>(p[2]) << 16u) | (static_cast<uint32_t>(p[3]) << 24u);
+}
+
+inline std::string format_mkkv_limit_hint(const char* env_name, uint64_t required_bytes) {
+  constexpr uint64_t kHardMaxConfigurable = 1ull << 40;
+  if (required_bytes > kHardMaxConfigurable) {
+    return "exceeds hard maximum " + std::to_string(kHardMaxConfigurable) + " bytes";
+  }
+  return std::string("set ") + env_name + " to at least " +
+         std::to_string(required_bytes) + " to override";
+}
+
+// Compute exact full-page FP32 decoded byte requirement from an MKKV v1/v2 header and
+// layer descriptors (supports scope_id=8 generic_global, scope_id=9 generic_mla, FWHT 4..7).
+bool compute_mkkv_required_decoded_bytes(const uint8_t* wire,
+                                         size_t wire_len,
+                                         uint64_t* out_decoded) {
+  if (!wire || !out_decoded || wire_len < 20u) return false;
+  if (std::memcmp(wire, "MKKV", 4u) != 0) return false;
+  const uint16_t version = read_u16_le(wire + 4u);
+  const uint8_t scope_id = wire[6u];
+  const uint16_t n_kv_heads = read_u16_le(wire + 10u);
+  const uint32_t n_tokens = read_u32_le(wire + 12u);
+  const uint16_t n_layers = read_u16_le(wire + 16u);
+  if ((version != 1u && version != 2u) || n_kv_heads == 0u || n_tokens == 0u || n_layers == 0u) {
+    return false;
+  }
+  const size_t desc_size = (version == 1u) ? 22u : 24u;
+  const uint64_t planes = (scope_id == 9u) ? 1ull : 2ull;
+  size_t pos = 20u;
+  uint64_t total = 0ull;
+  for (uint16_t i = 0; i < n_layers; ++i) {
+    if (pos + desc_size > wire_len) return false;
+    const uint16_t hd = read_u16_le(wire + pos + 2u);
+    const size_t lens_off = (version == 1u) ? 6u : 8u;
+    const uint32_t k_len = read_u32_le(wire + pos + lens_off);
+    const uint32_t v_len = read_u32_le(wire + pos + lens_off + 4u);
+    const uint32_t ks_len = read_u32_le(wire + pos + lens_off + 8u);
+    const uint32_t vs_len = read_u32_le(wire + pos + lens_off + 12u);
+    pos += desc_size;
+    const uint64_t payload_bytes =
+        static_cast<uint64_t>(k_len) + static_cast<uint64_t>(v_len) +
+        static_cast<uint64_t>(ks_len) + static_cast<uint64_t>(vs_len);
+    if (payload_bytes > wire_len - pos) return false;
+    pos += static_cast<size_t>(payload_bytes);
+    if (hd == 0u) return false;
+    const uint64_t per_tok = static_cast<uint64_t>(n_kv_heads) * static_cast<uint64_t>(hd);
+    if (per_tok > (std::numeric_limits<uint64_t>::max() / (planes * 4ull))) return false;
+    const uint64_t row_bytes = per_tok * planes * 4ull;
+    if (static_cast<uint64_t>(n_tokens) > (std::numeric_limits<uint64_t>::max() / row_bytes)) {
+      return false;
+    }
+    const uint64_t layer_decoded = static_cast<uint64_t>(n_tokens) * row_bytes;
+    if (layer_decoded > std::numeric_limits<uint64_t>::max() - total) return false;
+    total += layer_decoded;
+  }
+  if (pos != wire_len) return false;
+  *out_decoded = total;
+  return true;
+}
+
+bool validate_mkkv_wire_fail_closed(const uint8_t* wire,
+                                    size_t wire_len,
+                                    std::string* out_err,
+                                    bool strict_bolt_geometry = false,
+                                    MkkvWireSummary* out_summary = nullptr) {
+  size_t max_blob = MK_MAX_PAGE_BYTES;
+  const mk_status_t st_b = mk_resolve_max_page_bytes(&max_blob);
+  if (st_b != MK_OK) {
+    set_err(out_err, std::string("invalid MONGRELKV_MAX_BLOB_BYTES: ") + mk_status_str(st_b));
+    return false;
+  }
+  size_t max_decoded = MK_MAX_DECODED_BYTES;
+  const mk_status_t st_d = mk_resolve_max_decoded_bytes(&max_decoded);
+  if (st_d != MK_OK) {
+    set_err(out_err, std::string("invalid MONGRELKV_MAX_DECODED_BYTES: ") + mk_status_str(st_d));
+    return false;
+  }
+  if (wire_len > max_blob) {
+    set_err(out_err, "invalid MKKV payload: blob length " + std::to_string(wire_len) +
+                         " exceeds " + std::to_string(max_blob) + " bytes (" +
+                         format_mkkv_limit_hint("MONGRELKV_MAX_BLOB_BYTES",
+                                                static_cast<uint64_t>(wire_len)) +
+                         ")");
+    return false;
+  }
   MkkvGuard mg;
-  const mk_status_t st = mk_mkkv_parse(wire, wire_len, 0, &mg.page);
+  const mk_status_t st =
+      mk_mkkv_parse(wire, wire_len, strict_bolt_geometry ? 1 : 0, &mg.page);
   if (st != MK_OK) {
+    if (st == MK_ERR_SIZE_LIMIT) {
+      uint64_t req_decoded = 0ull;
+      if (compute_mkkv_required_decoded_bytes(wire, wire_len, &req_decoded) &&
+          req_decoded > static_cast<uint64_t>(max_decoded)) {
+        set_err(out_err, "invalid MKKV payload: decoded FP32 size " +
+                             std::to_string(req_decoded) + " exceeds " +
+                             std::to_string(max_decoded) + " bytes (" +
+                             format_mkkv_limit_hint("MONGRELKV_MAX_DECODED_BYTES", req_decoded) +
+                             ")");
+        return false;
+      }
+    }
     set_err(out_err, std::string("invalid MKKV payload: ") + mk_status_str(st));
     return false;
   }
   mg.valid = true;
+  if (out_summary) {
+    MkkvWireSummary s{};
+    s.version = mg.page.version;
+    s.scope_id = static_cast<uint8_t>(mg.page.scope);
+    s.is_mla = (mg.page.scope == MK_SCOPE_GENERIC_MLA);
+    s.n_kv_heads = mg.page.n_kv_heads;
+    s.n_tokens = mg.page.n_tokens;
+    s.n_layers = mg.page.n_layers;
+    const uint64_t planes = s.is_mla ? 1ull : 2ull;
+    for (size_t i = 0; i < mg.page.n_layers; ++i) {
+      const auto& lv = mg.page.layers[i];
+      if (lv.quant == MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT ||
+          lv.quant == MK_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT ||
+          lv.quant == MK_MKKV_QUANT_MLA_INT4_G32_FWHT ||
+          lv.quant == MK_MKKV_QUANT_MLA_INT4_G32_FWHT_B512) {
+        s.has_fwht = true;
+      }
+      s.decoded_fp32_bytes += static_cast<uint64_t>(mg.page.n_tokens) *
+                              static_cast<uint64_t>(mg.page.n_kv_heads) *
+                              static_cast<uint64_t>(lv.head_dim) * planes * 4ull;
+    }
+    *out_summary = s;
+  }
   return true;
 }
 
@@ -965,6 +1092,31 @@ uint64_t HydratedQwen4Cache::hits() const {
 uint64_t HydratedQwen4Cache::misses() const {
   std::lock_guard<std::mutex> lk(mu_);
   return misses_;
+}
+
+bool inspect_mkkv_wire(const uint8_t* wire,
+                       size_t wire_len,
+                       bool strict_bolt_geometry,
+                       MkkvWireSummary* out_summary,
+                       std::string* out_err) {
+#if !DANKATTN_HAS_MONGRELKV
+  (void)wire;
+  (void)wire_len;
+  (void)strict_bolt_geometry;
+  (void)out_summary;
+  set_err(out_err, "MongrelKV support was not compiled into this engine binary; rebuild with MONGRELKV_INCLUDE_DIR");
+  return false;
+#else
+  if (!wire || wire_len == 0) {
+    set_err(out_err, "empty MongrelKV payload");
+    return false;
+  }
+  if (mk_detect_format(wire, wire_len) != MK_FORMAT_MKKV) {
+    set_err(out_err, "expected MKKV wire magic");
+    return false;
+  }
+  return validate_mkkv_wire_fail_closed(wire, wire_len, out_err, strict_bolt_geometry, out_summary);
+#endif
 }
 
 bool peek_mhsp_n_pos(const uint8_t* wire,

@@ -1267,6 +1267,68 @@ int main() {
       }
     }
   }
+
+  // Scope 8/9 + FWHT wire inspection & MONGRELKV_MAX_DECODED_BYTES / MONGRELKV_MAX_BLOB_BYTES exact-min hints
+  {
+    const std::filesystem::path cdir = "../mongrelkv/conformance/vectors/positive";
+    if (std::filesystem::exists(cdir)) {
+      auto read_file = [](const std::filesystem::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        assert(f.good());
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)),
+                                    std::istreambuf_iterator<char>());
+      };
+
+      // 1. FWHT KV page (layer_quant_id 4)
+      const auto fwht_kv = read_file(cdir / "mkkv_v2_fa_k8_v4_fwht.mkkv");
+      MkkvWireSummary s_kv{};
+      std::string err;
+      assert(inspect_mkkv_wire(fwht_kv.data(), fwht_kv.size(), false, &s_kv, &err));
+      assert(!s_kv.is_mla && s_kv.has_fwht && s_kv.decoded_fp32_bytes > 0u);
+
+      // 2. MLA9 B512 FWHT page (scope_id=9, layer_quant_id=7, 1-plane decoded accounting)
+      const auto mla_b512 = read_file(cdir / "mkkv_v2_mla_d576_int4_fwht_b512.mkkv");
+      MkkvWireSummary s_mla{};
+      assert(inspect_mkkv_wire(mla_b512.data(), mla_b512.size(), false, &s_mla, &err));
+      assert(s_mla.scope_id == 9u && s_mla.is_mla && s_mla.has_fwht && s_mla.decoded_fp32_bytes > 0u);
+      // strict_bolt_geometry=true rejects scope_id=9 fail-closed
+      assert(!inspect_mkkv_wire(mla_b512.data(), mla_b512.size(), true, nullptr, &err));
+
+      // 3. MONGRELKV_MAX_DECODED_BYTES exact-minimum hint
+      const std::string tight_dec = std::to_string(s_mla.decoded_fp32_bytes - 1u);
+      assert(setenv("MONGRELKV_MAX_DECODED_BYTES", tight_dec.c_str(), 1) == 0);
+      err.clear();
+      assert(!inspect_mkkv_wire(mla_b512.data(), mla_b512.size(), false, nullptr, &err));
+      assert(err.find("MONGRELKV_MAX_DECODED_BYTES to at least " +
+                      std::to_string(s_mla.decoded_fp32_bytes)) != std::string::npos);
+      const std::string exact_dec = std::to_string(s_mla.decoded_fp32_bytes);
+      assert(setenv("MONGRELKV_MAX_DECODED_BYTES", exact_dec.c_str(), 1) == 0);
+      assert(inspect_mkkv_wire(mla_b512.data(), mla_b512.size(), false, nullptr, &err));
+      unsetenv("MONGRELKV_MAX_DECODED_BYTES");
+
+      // 4. MONGRELKV_MAX_BLOB_BYTES exact-minimum hint + proto resolve_max_mongrel_kv_bytes
+      const std::string tight_blob = std::to_string(mla_b512.size() - 1u);
+      assert(setenv("MONGRELKV_MAX_BLOB_BYTES", tight_blob.c_str(), 1) == 0);
+      err.clear();
+      assert(!inspect_mkkv_wire(mla_b512.data(), mla_b512.size(), false, nullptr, &err));
+      assert(err.find("MONGRELKV_MAX_BLOB_BYTES to at least " +
+                      std::to_string(mla_b512.size())) != std::string::npos);
+      uint32_t lim = 0;
+      assert(dankattn::proto::resolve_max_mongrel_kv_bytes(&lim));
+      assert(lim == static_cast<uint32_t>(mla_b512.size() - 1u));
+      // Values > UINT32_MAX up to 1 TiB are accepted and clamped to UINT32_MAX for OPUS framing
+      assert(setenv("MONGRELKV_MAX_BLOB_BYTES", "4294967296", 1) == 0);
+      assert(dankattn::proto::resolve_max_mongrel_kv_bytes(&lim));
+      assert(lim == UINT32_MAX);
+      assert(setenv("MONGRELKV_MAX_BLOB_BYTES", "invalid", 1) == 0);
+      assert(!dankattn::proto::resolve_max_mongrel_kv_bytes(&lim));
+      assert(setenv("MONGRELKV_MAX_BLOB_BYTES", "+1024", 1) == 0);
+      assert(!dankattn::proto::resolve_max_mongrel_kv_bytes(&lim));
+      unsetenv("MONGRELKV_MAX_BLOB_BYTES");
+      assert(dankattn::proto::resolve_max_mongrel_kv_bytes(&lim));
+      assert(lim == dankattn::proto::MAX_MONGREL_KV_BYTES);
+    }
+  }
   std::printf("test_mongrelkv (DANKATTN_HAS_MONGRELKV=1): ALL PASS\n");
 #else
   assert(!compiled_in());

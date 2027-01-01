@@ -124,6 +124,26 @@ bool peek_mhsp_n_pos(const uint8_t* wire,
                      uint32_t* out_n_pos,
                      std::string* out_err);
 
+struct MkkvWireSummary {
+  uint16_t version = 0;
+  uint8_t scope_id = 0;
+  bool is_mla = false;
+  bool has_fwht = false;
+  uint16_t n_kv_heads = 0;
+  uint32_t n_tokens = 0;
+  uint16_t n_layers = 0;
+  uint64_t decoded_fp32_bytes = 0;
+};
+
+// Strictly validate an MKKV v1/v2 wire blob (including scope_id=8 generic_global,
+// scope_id=9 generic_mla, and FWHT layer_quant_id 4..7) with exact-minimum
+// MONGRELKV_MAX_BLOB_BYTES / MONGRELKV_MAX_DECODED_BYTES ceiling hints.
+bool inspect_mkkv_wire(const uint8_t* wire,
+                       size_t wire_len,
+                       bool strict_bolt_geometry,
+                       MkkvWireSummary* out_summary,
+                       std::string* out_err);
+
 struct ExtractQwen4Options {
   uint8_t kv_type = 0;       // 0 = F16, 1 = Q8_0
   uint8_t rec_quant = 1;     // 0 = FP32 (v1), 1 = Int8Group32 (v2), 2 = Bf16 (v2)

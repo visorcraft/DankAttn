@@ -7,8 +7,10 @@ directly with zero duplicated wire codec or security code.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
+import inspect
 import json
 import os
 import re
@@ -17,7 +19,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,11 +34,13 @@ try:
         MHSP_PRESENCE_INDEXER,
         MHSP_PRESENCE_KV,
         CascadeStatePage,
+        KvQuantKind,
         LoadedMongrelKVPage,
         MongrelKVError,
         MongrelKVIntegrityError,
         MongrelKVPage,
         MongrelKVSecurityError,
+        MongrelKVValidationError,
         Qwen4StatePage,
         compute_mongrelkv_cache_key,
         extract_chat_system_prompt,
@@ -58,9 +62,31 @@ try:
         parse_strict_json_object,
     )
     try:
+        from mongrelkv.security import MAX_DECODED_BYTES
+    except ImportError:
+        MAX_DECODED_BYTES = 4 * 1024 * 1024 * 1024
+    try:
+        from mongrelkv.security import (
+            _MAX_CONFIGURABLE_BYTE_LIMIT as _HARD_MAX_BYTE_LIMIT,
+        )
+    except ImportError:
+        _HARD_MAX_BYTE_LIMIT = 1 << 40
+    try:
         from mongrelkv.security import resolve_max_blob_bytes as _resolve_max_blob_bytes
     except ImportError:
         _resolve_max_blob_bytes = None
+    try:
+        from mongrelkv.security import (
+            resolve_max_decoded_bytes as _resolve_max_decoded_bytes,
+        )
+    except ImportError:
+        _resolve_max_decoded_bytes = None
+    try:
+        from mongrelkv import SCOPE_TO_WIRE_ID, WIRE_ID_TO_SCOPE, is_mla_scope
+    except ImportError:
+        SCOPE_TO_WIRE_ID = {"generic_global": 8, "generic_mla": 9}
+        WIRE_ID_TO_SCOPE = {8: "generic_global", 9: "generic_mla"}
+        is_mla_scope = lambda scope: scope == "generic_mla"  # noqa: E731
 
     HAS_MONGRELKV = True
 except ImportError:
@@ -73,11 +99,13 @@ except ImportError:
     MHSP_PRESENCE_GDN = 4
     MHSP_PRESENCE_CONV = 8
     CascadeStatePage = None
+    KvQuantKind = None
     LoadedMongrelKVPage = None
     MongrelKVError = ValueError
     MongrelKVIntegrityError = ValueError
     MongrelKVPage = None
     MongrelKVSecurityError = ValueError
+    MongrelKVValidationError = ValueError
     Qwen4StatePage = None
     compute_mongrelkv_cache_key = None
     extract_chat_system_prompt = None
@@ -90,12 +118,257 @@ except ImportError:
     verify_page_security = None
     MAX_MANIFEST_BYTES = 4 * 1024 * 1024
     MAX_MONGREL_KV_BLOB_BYTES = 1024 * 1024 * 1024
+    MAX_DECODED_BYTES = 4 * 1024 * 1024 * 1024
+    _HARD_MAX_BYTE_LIMIT = 1 << 40
     _resolve_max_blob_bytes = None
+    _resolve_max_decoded_bytes = None
+    SCOPE_TO_WIRE_ID = {"generic_global": 8, "generic_mla": 9}
+    WIRE_ID_TO_SCOPE = {8: "generic_global", 9: "generic_mla"}
+    is_mla_scope = lambda scope: scope == "generic_mla"  # noqa: E731
     _normalize_hex_digest = None
     _open_confined_parent_dirfd = None
     _parse_expected_crc32 = None
     _read_confined_leaf = None
     parse_strict_json_object = None
+
+
+def _parse_bool_env(names: Sequence[str], default: bool = False) -> bool:
+    for name in names:
+        raw = os.environ.get(name)
+        if raw is None or not raw.strip():
+            continue
+        low = raw.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+        raise MongrelKVValidationError(
+            f"Invalid boolean {name}={raw!r}: expected one of 1/0/true/false/yes/no/on/off"
+        )
+    return default
+
+
+def _parse_byte_limit_fallback(
+    override: int | None, env_name: str, default: int
+) -> int:
+    if override is not None:
+        if (
+            isinstance(override, bool)
+            or not isinstance(override, int)
+            or override <= 0
+            or override > _HARD_MAX_BYTE_LIMIT
+        ):
+            raise MongrelKVValidationError(
+                f"Invalid {env_name} override {override!r}: must be an integer in 1..={_HARD_MAX_BYTE_LIMIT}"
+            )
+        return override
+    raw = os.environ.get(env_name)
+    if raw is None or not raw.strip():
+        return default
+    s = raw.strip()
+    if not (s.isascii() and s.isdigit()):
+        raise MongrelKVValidationError(
+            f"Invalid {env_name}={raw!r}: must be a positive base-10 ASCII integer"
+        )
+    val = int(s, 10)
+    if val <= 0 or val > _HARD_MAX_BYTE_LIMIT:
+        raise MongrelKVValidationError(
+            f"Invalid {env_name}={val}: must be in 1..={_HARD_MAX_BYTE_LIMIT}"
+        )
+    return val
+
+
+def resolve_max_blob_bytes(override: int | None = None) -> int:
+    """Resolve effective MongrelKV wire blob ceiling (override > MONGRELKV_MAX_BLOB_BYTES > 1 GiB)."""
+    if callable(_resolve_max_blob_bytes):
+        return int(_resolve_max_blob_bytes(override))
+    return _parse_byte_limit_fallback(
+        override, "MONGRELKV_MAX_BLOB_BYTES", int(MAX_MONGREL_KV_BLOB_BYTES)
+    )
+
+
+def resolve_max_decoded_bytes(override: int | None = None) -> int:
+    """Resolve effective MongrelKV decoded FP32 ceiling (override > MONGRELKV_MAX_DECODED_BYTES > 4 GiB)."""
+    if callable(_resolve_max_decoded_bytes):
+        return int(_resolve_max_decoded_bytes(override))
+    return _parse_byte_limit_fallback(
+        override, "MONGRELKV_MAX_DECODED_BYTES", int(MAX_DECODED_BYTES)
+    )
+
+
+def _format_blob_ceiling_error(
+    actual_bytes: int, limit_bytes: int, label: str = "MongrelKV page payload"
+) -> str:
+    hint = (
+        f"exceeds hard maximum {_HARD_MAX_BYTE_LIMIT} bytes"
+        if actual_bytes > _HARD_MAX_BYTE_LIMIT
+        else f"set MONGRELKV_MAX_BLOB_BYTES to at least {actual_bytes} to override"
+    )
+    return f"{label} ({actual_bytes} bytes) exceeds {limit_bytes}-byte ceiling ({hint})"
+
+
+def _format_decoded_ceiling_error(
+    actual_bytes: int, limit_bytes: int, label: str = "MongrelKV decoded FP32 size"
+) -> str:
+    hint = (
+        f"exceeds hard maximum {_HARD_MAX_BYTE_LIMIT} bytes"
+        if actual_bytes > _HARD_MAX_BYTE_LIMIT
+        else f"set MONGRELKV_MAX_DECODED_BYTES to at least {actual_bytes} to override"
+    )
+    return f"{label} ({actual_bytes} bytes) exceeds {limit_bytes}-byte ceiling ({hint})"
+
+
+def _compute_mkkv_decoded_bytes_exact(raw_blob: bytes) -> int | None:
+    """Compute exact full-page FP32 decoded bytes for an MKKV v1/v2 blob (1 plane for scope_id=9)."""
+    if len(raw_blob) < 20 or raw_blob[:4] != b"MKKV":
+        return None
+    import struct as _st
+
+    version, scope_id, _qb, _gs, n_kv_heads, n_tokens, n_layers, _flags = _st.unpack_from(
+        "<HBBHHIHH", raw_blob, 4
+    )
+    if version not in (1, 2) or n_kv_heads == 0 or n_tokens == 0 or n_layers == 0:
+        return None
+    desc_size = 22 if version == 1 else 24
+    lens_off = 6 if version == 1 else 8
+    planes = 1 if scope_id == 9 else 2
+    pos = 20
+    total = 0
+    for _ in range(n_layers):
+        if pos + desc_size > len(raw_blob):
+            return None
+        (hd,) = _st.unpack_from("<H", raw_blob, pos + 2)
+        k_len, v_len, ks_len, vs_len = _st.unpack_from("<4I", raw_blob, pos + lens_off)
+        pos += desc_size
+        payload = k_len + v_len + ks_len + vs_len
+        if pos + payload > len(raw_blob) or hd == 0:
+            return None
+        pos += payload
+        total += n_tokens * n_kv_heads * hd * planes * 4
+    if pos != len(raw_blob):
+        return None
+    return total
+
+
+def _parse_metadata_with_limits(
+    raw_blob: bytes,
+    *,
+    strict_bolt_geometry: bool = False,
+    max_blob_bytes: int | None = None,
+    max_decoded_bytes: int | None = None,
+) -> Any:
+    """Call canonical `parse_mongrelkv_page_metadata` forwarding blob & decoded caps."""
+    eff_blob = resolve_max_blob_bytes(max_blob_bytes)
+    eff_decoded = resolve_max_decoded_bytes(max_decoded_bytes)
+    if len(raw_blob) > eff_blob:
+        raise MongrelKVValidationError(
+            _format_blob_ceiling_error(len(raw_blob), eff_blob, "MongrelKV page blob")
+        )
+    kwargs: dict[str, Any] = {"strict_bolt_geometry": strict_bolt_geometry}
+    forwarded_decoded = False
+    try:
+        params = inspect.signature(parse_mongrelkv_page_metadata).parameters
+        if "max_blob_bytes" in params:
+            kwargs["max_blob_bytes"] = eff_blob
+        if "max_decoded_bytes" in params:
+            kwargs["max_decoded_bytes"] = eff_decoded
+            forwarded_decoded = True
+    except (TypeError, ValueError):
+        pass
+    if not forwarded_decoded:
+        req_decoded = _compute_mkkv_decoded_bytes_exact(raw_blob)
+        if req_decoded is not None and req_decoded > eff_decoded:
+            raise MongrelKVValidationError(
+                _format_decoded_ceiling_error(req_decoded, eff_decoded, "MKKV decoded FP32 size")
+            )
+    return parse_mongrelkv_page_metadata(raw_blob, **kwargs)
+
+
+def _enforce_mkkv_quant_policy(
+    page: Any,
+    *,
+    allow_mla_int4: bool = True,
+    allow_mla_int4_fwht: bool | None = None,
+    allow_kv_int4_fwht: bool = True,
+) -> None:
+    """Enforce v1.2.0 MKKV scope_id=9 (generic_mla) and FWHT (4..7) security policy."""
+    if MongrelKVPage is None or not isinstance(page, MongrelKVPage) or KvQuantKind is None:
+        return
+    mla_fwht_quants = tuple(
+        getattr(KvQuantKind, name)
+        for name in ("MLA_INT4_G32_FWHT", "MLA_INT4_G32_FWHT_B512")
+        if hasattr(KvQuantKind, name)
+    )
+    kv_fwht_quants = tuple(
+        getattr(KvQuantKind, name)
+        for name in ("K_INT8_V_INT4_G32_FWHT", "K_INT4_V_INT4_G32_FWHT")
+        if hasattr(KvQuantKind, name)
+    )
+    if getattr(page, "scope", "") == "generic_mla":
+        eff_allow_fwht = allow_mla_int4 if allow_mla_int4_fwht is None else allow_mla_int4_fwht
+        for lv in page.layers:
+            if lv.quant == KvQuantKind.INT4_G32 and not allow_mla_int4:
+                raise MongrelKVSecurityError(
+                    f"MongrelKV generic_mla layer {lv.layer_id} uses int4_g32, "
+                    "which is rejected by production MLA policy (allow_mla_int4=False)"
+                )
+            if lv.quant in mla_fwht_quants and not eff_allow_fwht:
+                raise MongrelKVSecurityError(
+                    f"MongrelKV generic_mla layer {lv.layer_id} uses {lv.quant.label}, "
+                    "which is rejected by MLA INT4 policy (allow_mla_int4_fwht=False)"
+                )
+    elif not allow_kv_int4_fwht:
+        for lv in page.layers:
+            if lv.quant in kv_fwht_quants:
+                raise MongrelKVSecurityError(
+                    f"MongrelKV layer {lv.layer_id} uses {lv.quant.label}, "
+                    "which is rejected by KV FWHT policy (allow_kv_int4_fwht=False)"
+                )
+
+
+def inspect_mkkv_wire_metadata(
+    wire_bytes: bytes,
+    *,
+    strict_bolt_geometry: bool = False,
+    max_blob_bytes: int | None = None,
+    max_decoded_bytes: int | None = None,
+    allow_mla_int4: bool = True,
+    allow_mla_int4_fwht: bool | None = None,
+    allow_kv_int4_fwht: bool = True,
+) -> dict[str, Any]:
+    """Validate an MKKV v1/v2 payload (including scope_id=8, scope_id=9, and FWHT 4..7) fail-closed."""
+    if not HAS_MONGRELKV:
+        raise MongrelKVRequestError("MongrelKV requires the 'mongrelkv' Python package")
+    try:
+        page = _parse_metadata_with_limits(
+            wire_bytes,
+            strict_bolt_geometry=strict_bolt_geometry,
+            max_blob_bytes=max_blob_bytes,
+            max_decoded_bytes=max_decoded_bytes,
+        )
+        if not isinstance(page, MongrelKVPage):
+            raise MongrelKVRequestError(
+                f"Expected MKKV page, got {type(page).__name__}"
+            )
+        _enforce_mkkv_quant_policy(
+            page,
+            allow_mla_int4=allow_mla_int4,
+            allow_mla_int4_fwht=allow_mla_int4_fwht,
+            allow_kv_int4_fwht=allow_kv_int4_fwht,
+        )
+    except MongrelKVError as exc:
+        raise MongrelKVRequestError(str(exc)) from exc
+    return {
+        "version": int(page.version),
+        "scope": str(page.scope),
+        "scope_id": int(SCOPE_TO_WIRE_ID.get(page.scope, -1)),
+        "is_mla": bool(is_mla_scope(page.scope)),
+        "has_fwht": any(bool(getattr(lv.quant, "is_fwht", False)) for lv in page.layers),
+        "n_tokens": int(page.n_tokens),
+        "n_kv_heads": int(page.n_kv_heads),
+        "layer_ids": tuple(int(lv.layer_id) for lv in page.layers),
+        "layer_quants": tuple(str(lv.quant.label) for lv in page.layers),
+    }
 
 MONGRELKV_SALT_PREFIX = "mongrelkv:"
 STANDARD_SALT_PREFIX = "standard:"
@@ -218,6 +491,10 @@ class MongrelKVServerPolicy:
     cap: int = 131072
     pack_config: Mapping[str, Any] | None = None
     immutable_page_cache: bool = False
+    strict_disk_reverify: bool | None = None
+    allow_mla_int4: bool = True
+    allow_mla_int4_fwht: bool | None = None
+    allow_kv_int4_fwht: bool = True
 
     @classmethod
     def from_cli(
@@ -230,6 +507,10 @@ class MongrelKVServerPolicy:
         pack_dir: str | None = None,
         cap: int = 131072,
         immutable_page_cache: bool = False,
+        strict_disk_reverify: bool | None = None,
+        allow_mla_int4: bool = True,
+        allow_mla_int4_fwht: bool | None = None,
+        allow_kv_int4_fwht: bool = True,
     ) -> MongrelKVServerPolicy:
         norm_dir = (allowed_dir or "").strip()
         if norm_dir:
@@ -264,6 +545,10 @@ class MongrelKVServerPolicy:
             cap=int(cap),
             pack_config=pack_cfg,
             immutable_page_cache=bool(immutable_page_cache),
+            strict_disk_reverify=strict_disk_reverify,
+            allow_mla_int4=bool(allow_mla_int4),
+            allow_mla_int4_fwht=allow_mla_int4_fwht,
+            allow_kv_int4_fwht=bool(allow_kv_int4_fwht),
         )
 
 
@@ -278,6 +563,8 @@ class PreparedMongrelKV:
     cache_salt: str
     page_ref: str
     tenant_id: str | None = None
+    wire_loader: Callable[[], bytes] | None = None
+    stat_fast_path_hit: bool = False
 
 
 def _load_pack_config(pack_dir: str) -> dict[str, Any] | None:
@@ -391,14 +678,20 @@ class MongrelKVPageStore:
 
     def __init__(
         self,
-        max_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
+        max_bytes: int | None = None,
         max_pages: int = _MAX_RESIDENT_PAGES,
     ) -> None:
         self._lock = threading.Lock()
-        self._max_bytes = max_bytes
+        self._max_bytes_override = max_bytes
         self._max_pages = max_pages
         self._total_bytes = 0
         self._pages: dict[tuple[str, str], ResidentMongrelKVPage] = {}
+
+    @property
+    def _max_bytes(self) -> int:
+        if self._max_bytes_override is not None:
+            return int(self._max_bytes_override)
+        return resolve_max_blob_bytes()
 
     def register(
         self,
@@ -428,14 +721,38 @@ class MongrelKVPageStore:
             )
         if not isinstance(tenant_id, str) or "\x00" in tenant_id or len(tenant_id) > 256:
             raise MongrelKVRequestError("invalid tenant_id")
-        if not wire_bytes or len(wire_bytes) > self._max_bytes:
-            raise MongrelKVRequestError("MongrelKV page payload empty or exceeds 256 MiB ceiling")
         try:
-            page = parse_mongrelkv_page_metadata(wire_bytes)
+            eff_max_blob = self._max_bytes
+            eff_max_decoded = resolve_max_decoded_bytes()
+        except MongrelKVError as exc:
+            raise MongrelKVRequestError(str(exc)) from exc
+        if not wire_bytes:
+            raise MongrelKVRequestError("MongrelKV page payload must be non-empty")
+        if len(wire_bytes) > eff_max_blob:
+            raise MongrelKVRequestError(
+                _format_blob_ceiling_error(len(wire_bytes), eff_max_blob)
+            )
+        try:
+            page = _parse_metadata_with_limits(
+                wire_bytes,
+                max_blob_bytes=eff_max_blob,
+                max_decoded_bytes=eff_max_decoded,
+            )
+            _enforce_mkkv_quant_policy(
+                page,
+                allow_mla_int4=policy.allow_mla_int4,
+                allow_mla_int4_fwht=policy.allow_mla_int4_fwht,
+                allow_kv_int4_fwht=policy.allow_kv_int4_fwht,
+            )
             sha_hex, crc_val = verify_page_security(wire_bytes, page)
         except MongrelKVError as exc:
             raise MongrelKVRequestError(str(exc)) from exc
         if not isinstance(page, Qwen4StatePage):
+            if MongrelKVPage is not None and isinstance(page, MongrelKVPage):
+                raise MongrelKVRequestError(
+                    f"Unsupported architecture: MongrelKVPage (scope={page.scope!r}) "
+                    "pages are not supported on Qwen4 (expected MHSP)"
+                )
             raise MongrelKVRequestError(
                 f"Unsupported architecture: {type(page).__name__} pages are not supported on Qwen4 (expected MHSP)"
             )
@@ -467,7 +784,7 @@ class MongrelKVPageStore:
             delta = len(wire_bytes) - (len(old.wire_bytes) if old else 0)
             if old is None and len(self._pages) >= self._max_pages:
                 raise MongrelKVRequestError("resident MongrelKV page cache full (max page count)")
-            if self._total_bytes + delta > self._max_bytes:
+            if self._total_bytes + delta > eff_max_blob:
                 raise MongrelKVRequestError("resident MongrelKV page cache full (byte budget)")
             self._pages[key] = entry
             self._total_bytes += delta
@@ -1089,45 +1406,228 @@ def _verify_manifest_temporal_window(
 
 
 @dataclass(frozen=True)
+class _FileStatIdentity:
+    """POSIX stat identity capturing dev, ino, size, mtime_ns, and ctime_ns."""
+
+    dev: int
+    ino: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+
+@dataclass(frozen=True)
+class _BundleStatIdentity:
+    """Stat identity across the page blob and optional manifest / .raw sidecars."""
+
+    page: _FileStatIdentity
+    manifest: _FileStatIdentity | None = None
+    raw_sidecar: _FileStatIdentity | None = None
+
+
+def _stat_identity_from_stat_result(st: os.stat_result) -> _FileStatIdentity:
+    return _FileStatIdentity(
+        dev=int(st.st_dev),
+        ino=int(st.st_ino),
+        size=int(st.st_size),
+        mtime_ns=int(st.st_mtime_ns),
+        ctime_ns=int(st.st_ctime_ns),
+    )
+
+
+def _stat_confined_leaf_fd(
+    parent_fd: int,
+    leaf: str,
+    max_bytes: int,
+    label: str,
+    *,
+    optional: bool,
+    configurable_blob: bool = True,
+) -> _FileStatIdentity | None:
+    """Stat a regular file inside pinned `parent_fd` with `follow_symlinks=False` (fail closed)."""
+    if not leaf or "/" in leaf or "\\" in leaf or "\x00" in leaf or leaf in (".", ".."):
+        raise MongrelKVSecurityError(f"Invalid MongrelKV leaf filename: {leaf!r}")
+    try:
+        st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        if optional:
+            return None
+        raise MongrelKVSecurityError(f"MongrelKV file not found: {label}") from None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise MongrelKVSecurityError(
+                f"Refusing to open symlinked MongrelKV file: {label}"
+            ) from exc
+        raise MongrelKVSecurityError(f"Cannot stat MongrelKV file {label}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise MongrelKVSecurityError(f"Refusing to open symlinked MongrelKV file: {label}")
+    if not stat.S_ISREG(st.st_mode):
+        raise MongrelKVSecurityError(f"MongrelKV path is not a regular file: {label}")
+    if st.st_size > max_bytes:
+        if configurable_blob:
+            raise MongrelKVValidationError(
+                _format_blob_ceiling_error(int(st.st_size), max_bytes, f"MongrelKV file {label!r}")
+            )
+        raise MongrelKVValidationError(
+            f"MongrelKV manifest {label!r} ({int(st.st_size)} bytes) exceeds fixed {max_bytes}-byte manifest ceiling"
+        )
+    return _stat_identity_from_stat_result(st)
+
+
+def _read_confined_leaf_with_id(
+    parent_fd: int,
+    leaf: str,
+    max_bytes: int,
+    label: str,
+    *,
+    optional: bool,
+    configurable_blob: bool = True,
+) -> tuple[bytes | None, _FileStatIdentity | None]:
+    """Read a regular file inside pinned `parent_fd` with `O_NOFOLLOW` and fail-closed pre/post `fstat`."""
+    if not leaf or "/" in leaf or "\\" in leaf or "\x00" in leaf or leaf in (".", ".."):
+        raise MongrelKVSecurityError(f"Invalid MongrelKV leaf filename: {leaf!r}")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(leaf, flags, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT and optional:
+            return None, None
+        if exc.errno == errno.ENOENT:
+            raise MongrelKVSecurityError(f"MongrelKV file not found: {label}") from exc
+        if exc.errno == errno.ELOOP:
+            raise MongrelKVSecurityError(
+                f"Refusing to open symlinked MongrelKV file: {label}"
+            ) from exc
+        if exc.errno in (errno.ENXIO, errno.EWOULDBLOCK):
+            raise MongrelKVSecurityError(
+                f"Refusing to open non-regular MongrelKV file (FIFO/device): {label}"
+            ) from exc
+        raise MongrelKVSecurityError(f"Cannot open MongrelKV file {label}: {exc}") from exc
+
+    file_id: _FileStatIdentity | None = None
+    try:
+        st_pre = os.fstat(fd)
+        if not stat.S_ISREG(st_pre.st_mode):
+            raise MongrelKVSecurityError(f"MongrelKV path is not a regular file: {label}")
+        if st_pre.st_size > max_bytes:
+            if configurable_blob:
+                raise MongrelKVValidationError(
+                    _format_blob_ceiling_error(
+                        int(st_pre.st_size), max_bytes, f"MongrelKV file {label!r}"
+                    )
+                )
+            raise MongrelKVValidationError(
+                f"MongrelKV manifest {label!r} ({int(st_pre.st_size)} bytes) exceeds fixed {max_bytes}-byte manifest ceiling"
+            )
+        id_pre = _stat_identity_from_stat_result(st_pre)
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(max_bytes + 1)
+            st_post = os.fstat(f.fileno())
+            if not stat.S_ISREG(st_post.st_mode):
+                raise MongrelKVSecurityError(
+                    f"MongrelKV path ceased to be a regular file during read: {label}"
+                )
+            id_post = _stat_identity_from_stat_result(st_post)
+            if id_pre != id_post or len(data) != id_post.size:
+                raise MongrelKVSecurityError(
+                    f"MongrelKV file mutated during read (TOCTOU): {label}"
+                )
+            file_id = id_post
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > max_bytes:
+        if configurable_blob:
+            raise MongrelKVValidationError(
+                _format_blob_ceiling_error(len(data), max_bytes, f"MongrelKV file {label!r}")
+            )
+        raise MongrelKVValidationError(
+            f"MongrelKV manifest {label!r} ({len(data)} bytes) exceeds fixed {max_bytes}-byte manifest ceiling"
+        )
+    return data, file_id
+
+
+@dataclass(frozen=True)
+class _PathMetaEntry:
+    """Lightweight stat-verified metadata entry (never retains raw page blobs)."""
+
+    bundle_id: _BundleStatIdentity
+    loaded: Any
+    canonical_path: str
+
+
+@dataclass(frozen=True)
 class _CachedVerifiedMetadata:
     loaded: Any
     raw_blob: bytes | None = None
 
 
 class MongrelKVMetadataCache:
-    """Bounded TOCTOU-safe digest-keyed metadata cache + opt-in immutable path cache.
+    """Bounded TOCTOU-safe stat-verified path-meta cache, digest cache, and opt-in immutable path cache.
 
-    By default (``immutable_page_cache=False``), every request performs a confined
-    single-read from disk, hashes the bytes, and only skips re-parsing / re-HMACing
-    when the exact ``(blob_sha256, manifest_sha256, sidecar_sha256, hmac_key_digest,
-    strict_bolt_geometry)`` digest matches. Per-request pins and temporal validity
-    windows ``[valid_from_ts, valid_to_ts]`` are ALWAYS enforced on every hit.
+    By default (``immutable_page_cache=False``):
+    1. When the engine's hydrated cache already holds a page (checked via ``hydrated_key_checker``),
+       a confined ``openat`` + ``os.stat(..., follow_symlinks=False)`` verifies ``(dev, ino, size,
+       mtime_ns, ctime_ns)`` across the page and sidecars. On match, disk content reads and SHA-256
+       hashing are skipped while all per-request pins and temporal validity windows are re-enforced.
+       Any stat mismatch immediately evicts the stale entry and falls back to full confined read.
+    2. Cold/unhydrated reads execute a confined single-read from disk with pre/post ``fstat``,
+       hash the bytes, and only skip re-parsing / re-HMACing when the exact digest matches.
     """
 
     def __init__(
         self,
         *,
         max_entries: int = 32,
+        max_path_meta_entries: int = 256,
         max_immutable_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
         immutable_page_cache: bool = False,
+        strict_disk_reverify: bool | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self._max_entries = max(1, int(max_entries))
+        self._max_path_meta_entries = max(0, int(max_path_meta_entries))
         self._max_immutable_bytes = max(1, int(max_immutable_bytes))
         self.immutable_page_cache = bool(immutable_page_cache)
+        self._strict_disk_reverify_override = strict_disk_reverify
         self._digest_entries: OrderedDict[
-            tuple[str, str, str, str, bool], _CachedVerifiedMetadata
+            tuple[Any, ...], _CachedVerifiedMetadata
         ] = OrderedDict()
+        self._path_meta_entries: OrderedDict[tuple[Any, ...], _PathMetaEntry] = OrderedDict()
+        self._path_meta_generation = 0
         self._path_entries: OrderedDict[
-            tuple[str, str, bool], _CachedVerifiedMetadata
+            tuple[Any, ...], _CachedVerifiedMetadata
         ] = OrderedDict()
         self._path_bytes = 0
         self.digest_hits = 0
         self.digest_misses = 0
         self.path_hits = 0
+        self.stat_fast_path_hits = 0
+        self.stat_fast_path_misses = 0
+        self.stat_stale_evictions = 0
+
+    @property
+    def strict_disk_reverify(self) -> bool:
+        if self._strict_disk_reverify_override is not None:
+            return bool(self._strict_disk_reverify_override)
+        return _parse_bool_env(
+            ("MONGRELKV_STRICT_DISK_REVERIFY", "DANKATTN_MONGRELKV_STRICT_DISK_REVERIFY"),
+            False,
+        )
+
+    @property
+    def path_meta_generation(self) -> int:
+        with self._lock:
+            return self._path_meta_generation
 
     def get_by_digest(
-        self, key: tuple[str, str, str, str, bool]
+        self, key: tuple[Any, ...]
     ) -> _CachedVerifiedMetadata | None:
         with self._lock:
             entry = self._digest_entries.get(key)
@@ -1139,7 +1639,7 @@ class MongrelKVMetadataCache:
             return entry
 
     def put_by_digest(
-        self, key: tuple[str, str, str, str, bool], loaded: Any
+        self, key: tuple[Any, ...], loaded: Any
     ) -> None:
         with self._lock:
             self._digest_entries[key] = _CachedVerifiedMetadata(
@@ -1149,8 +1649,58 @@ class MongrelKVMetadataCache:
             while len(self._digest_entries) > self._max_entries:
                 self._digest_entries.popitem(last=False)
 
+    def get_path_meta(self, key: tuple[Any, ...]) -> _PathMetaEntry | None:
+        if self._max_path_meta_entries <= 0:
+            return None
+        with self._lock:
+            entry = self._path_meta_entries.get(key)
+            if entry is not None:
+                self._path_meta_entries.move_to_end(key)
+            return entry
+
+    def delete_path_meta(self, key: tuple[Any, ...]) -> bool:
+        with self._lock:
+            return self._path_meta_entries.pop(key, None) is not None
+
+    def put_path_meta(
+        self, key: tuple[Any, ...], entry: _PathMetaEntry, expected_generation: int
+    ) -> bool:
+        if self._max_path_meta_entries <= 0:
+            return False
+        with self._lock:
+            if self._path_meta_generation != expected_generation:
+                return False
+            self._path_meta_entries[key] = entry
+            self._path_meta_entries.move_to_end(key)
+            while len(self._path_meta_entries) > self._max_path_meta_entries:
+                self._path_meta_entries.popitem(last=False)
+            return True
+
+    def invalidate_path_meta_cache(self) -> int:
+        with self._lock:
+            self._path_meta_generation += 1
+            self._path_meta_entries.clear()
+            return self._path_meta_generation
+
+    def invalidate_path(self, path: str | Path, *, allowed_dir: str | Path | None = None) -> None:
+        path_str = str(path)
+        candidates = {path_str}
+        if allowed_dir is not None:
+            try:
+                candidates.add(str(Path(allowed_dir).resolve(strict=True) / Path(path_str)))
+            except OSError:
+                pass
+        with self._lock:
+            self._path_meta_generation += 1
+            for k in [k for k, v in self._path_meta_entries.items() if v.canonical_path in candidates or (k and k[0] in candidates)]:
+                self._path_meta_entries.pop(k, None)
+            for k in [k for k in self._path_entries.keys() if k and any(c in k[0] for c in candidates)]:
+                old = self._path_entries.pop(k, None)
+                if old is not None and old.raw_blob is not None:
+                    self._path_bytes -= len(old.raw_blob)
+
     def get_by_path(
-        self, key: tuple[str, str, bool], *, allow_immutable: bool = False
+        self, key: tuple[Any, ...], *, allow_immutable: bool = False
     ) -> _CachedVerifiedMetadata | None:
         if not (self.immutable_page_cache or allow_immutable):
             return None
@@ -1163,7 +1713,7 @@ class MongrelKVMetadataCache:
 
     def put_by_path(
         self,
-        key: tuple[str, str, bool],
+        key: tuple[Any, ...],
         loaded: Any,
         raw_blob: bytes,
         *,
@@ -1192,7 +1742,9 @@ class MongrelKVMetadataCache:
 
     def clear(self) -> None:
         with self._lock:
+            self._path_meta_generation += 1
             self._digest_entries.clear()
+            self._path_meta_entries.clear()
             self._path_entries.clear()
             self._path_bytes = 0
 
@@ -1294,23 +1846,50 @@ def _load_confined_verified_page_and_raw_bytes(
     current_unix_ts: int | None = None,
     metadata_cache: MongrelKVMetadataCache | None = None,
     immutable_page_cache: bool = False,
+    hydrated_key_checker: Callable[[str], bool] | None = None,
+    strict_disk_reverify: bool | None = None,
+    allow_mla_int4: bool = True,
+    allow_mla_int4_fwht: bool | None = None,
+    allow_kv_int4_fwht: bool = True,
 ) -> tuple[Any, bytes]:
     """Single-read descriptor-pinned confined load returning (LoadedMongrelKVPage, raw_wire_bytes).
 
     Uses ``parse_mongrelkv_page_metadata`` (``decode_tensors=False``,
     ``decode_recurrent_states=False``) so Python NEVER performs a 30L CPU FP32 GDN
     decode before handing raw wire bytes to DankAttn's C++ engine, and pairs it with
-    a bounded TOCTOU-safe digest cache (plus opt-in ``immutable_page_cache``).
+    a TOCTOU-safe stat-verified hydrated-first fast path, bounded digest cache, and
+    opt-in ``immutable_page_cache``.
     """
     cache = metadata_cache if metadata_cache is not None else _DEFAULT_METADATA_CACHE
+    eff_max_blob = resolve_max_blob_bytes()
+    eff_max_decoded = resolve_max_decoded_bytes()
+    eff_strict = (
+        bool(strict_disk_reverify)
+        if strict_disk_reverify is not None
+        else cache.strict_disk_reverify
+    )
     hmac_digest = (
         hashlib.sha256(hmac_key).hexdigest() if hmac_key is not None else ""
     )
-    use_immutable_path = bool(immutable_page_cache or cache.immutable_page_cache)
-    path_key = (f"{allowed_dir}:{page_ref}", hmac_digest, bool(opts.strict_bolt_geometry))
+    use_immutable_path = bool(
+        (immutable_page_cache or cache.immutable_page_cache) and not eff_strict
+    )
+    path_key = (
+        f"{allowed_dir}:{page_ref}",
+        hmac_digest,
+        bool(opts.strict_bolt_geometry),
+        eff_max_blob,
+        eff_max_decoded,
+    )
     if use_immutable_path:
         path_hit = cache.get_by_path(path_key, allow_immutable=True)
         if path_hit is not None and path_hit.raw_blob is not None:
+            if len(path_hit.raw_blob) > eff_max_blob:
+                raise MongrelKVValidationError(
+                    _format_blob_ceiling_error(
+                        len(path_hit.raw_blob), eff_max_blob, f"MongrelKV file {page_ref!r}"
+                    )
+                )
             eff_ts = (
                 current_unix_ts
                 if current_unix_ts is not None
@@ -1319,45 +1898,159 @@ def _load_confined_verified_page_and_raw_bytes(
             _verify_cached_loaded_expectations(
                 path_hit.loaded, opts, effective_unix_ts=eff_ts
             )
+            _enforce_mkkv_quant_policy(
+                path_hit.loaded.page,
+                allow_mla_int4=allow_mla_int4,
+                allow_mla_int4_fwht=allow_mla_int4_fwht,
+                allow_kv_int4_fwht=allow_kv_int4_fwht,
+            )
             return path_hit.loaded, path_hit.raw_blob
 
-    parent_fd, leaf, resolved = _open_confined_parent_dirfd(allowed_dir, page_ref)
-    try:
-        max_blob = (
-            int(_resolve_max_blob_bytes())
-            if callable(_resolve_max_blob_bytes)
-            else int(MAX_MONGREL_KV_BLOB_BYTES)
+    if (
+        not use_immutable_path
+        and not eff_strict
+        and hydrated_key_checker is not None
+    ):
+        stat_parent_fd, stat_leaf, stat_resolved = _open_confined_parent_dirfd(
+            allowed_dir, page_ref
         )
-        raw_blob = _read_confined_leaf(
-            parent_fd, leaf, max_blob, page_ref, optional=False
+        try:
+            page_id = _stat_confined_leaf_fd(
+                stat_parent_fd, stat_leaf, eff_max_blob, page_ref, optional=False
+            )
+            assert page_id is not None
+            stat_stem = Path(stat_leaf).stem
+            raw_sidecar_id = _stat_confined_leaf_fd(
+                stat_parent_fd,
+                f"{stat_stem}.raw",
+                eff_max_blob,
+                f"{stat_stem}.raw",
+                optional=True,
+            )
+            manifest_id = _stat_confined_leaf_fd(
+                stat_parent_fd,
+                f"{stat_stem}.manifest.json",
+                MAX_MANIFEST_BYTES,
+                f"{stat_stem}.manifest.json",
+                optional=True,
+                configurable_blob=False,
+            )
+            if manifest_id is None and f"{stat_leaf}.manifest.json" != f"{stat_stem}.manifest.json":
+                manifest_id = _stat_confined_leaf_fd(
+                    stat_parent_fd,
+                    f"{stat_leaf}.manifest.json",
+                    MAX_MANIFEST_BYTES,
+                    f"{stat_leaf}.manifest.json",
+                    optional=True,
+                    configurable_blob=False,
+                )
+        finally:
+            os.close(stat_parent_fd)
+
+        cur_bundle_id = _BundleStatIdentity(
+            page=page_id, manifest=manifest_id, raw_sidecar=raw_sidecar_id
+        )
+        meta_key = (
+            str(stat_resolved),
+            hmac_digest,
+            bool(opts.strict_bolt_geometry),
+            eff_max_blob,
+            eff_max_decoded,
+        )
+        cached_meta = cache.get_path_meta(meta_key)
+        if cached_meta is not None:
+            if cached_meta.bundle_id != cur_bundle_id:
+                cache.delete_path_meta(meta_key)
+                with cache._lock:
+                    cache.stat_stale_evictions += 1
+                    cache.stat_fast_path_misses += 1
+            elif hydrated_key_checker(cached_meta.loaded.sha256):
+                eff_ts = (
+                    current_unix_ts
+                    if current_unix_ts is not None
+                    else (
+                        int(time.time())
+                        if cached_meta.loaded.manifest is not None
+                        else None
+                    )
+                )
+                _verify_cached_loaded_expectations(
+                    cached_meta.loaded, opts, effective_unix_ts=eff_ts
+                )
+                _enforce_mkkv_quant_policy(
+                    cached_meta.loaded.page,
+                    allow_mla_int4=allow_mla_int4,
+                    allow_mla_int4_fwht=allow_mla_int4_fwht,
+                    allow_kv_int4_fwht=allow_kv_int4_fwht,
+                )
+                with cache._lock:
+                    cache.stat_fast_path_hits += 1
+                return cached_meta.loaded, b""
+            else:
+                with cache._lock:
+                    cache.stat_fast_path_misses += 1
+        else:
+            with cache._lock:
+                cache.stat_fast_path_misses += 1
+
+    meta_gen_before = cache.path_meta_generation
+    parent_fd, leaf, resolved = _open_confined_parent_dirfd(allowed_dir, page_ref)
+    page_id_read: _FileStatIdentity | None = None
+    manifest_id_read: _FileStatIdentity | None = None
+    raw_sidecar_id_read: _FileStatIdentity | None = None
+    bundle_id_ok = True
+    try:
+        raw_blob, page_id_read = _read_confined_leaf_with_id(
+            parent_fd, leaf, eff_max_blob, page_ref, optional=False
         )
         assert raw_blob is not None
+        if page_id_read is None:
+            bundle_id_ok = False
         stem = Path(leaf).stem
-        raw_sidecar_bytes = _read_confined_leaf(
+        raw_sidecar_bytes, raw_sidecar_id_read = _read_confined_leaf_with_id(
             parent_fd,
             f"{stem}.raw",
-            max_blob,
+            eff_max_blob,
             f"{stem}.raw",
             optional=True,
         )
+        if raw_sidecar_bytes is not None and raw_sidecar_id_read is None:
+            bundle_id_ok = False
         manifest_obj: dict[str, Any] | None = None
-        raw_manifest = _read_confined_leaf(
+        raw_manifest, manifest_id_read = _read_confined_leaf_with_id(
             parent_fd,
             f"{stem}.manifest.json",
             MAX_MANIFEST_BYTES,
             f"{stem}.manifest.json",
             optional=True,
+            configurable_blob=False,
         )
-        if raw_manifest is None:
-            raw_manifest = _read_confined_leaf(
+        if raw_manifest is not None:
+            if manifest_id_read is None:
+                bundle_id_ok = False
+        elif f"{leaf}.manifest.json" != f"{stem}.manifest.json":
+            raw_manifest, manifest_id_read = _read_confined_leaf_with_id(
                 parent_fd,
                 f"{leaf}.manifest.json",
                 MAX_MANIFEST_BYTES,
                 f"{leaf}.manifest.json",
                 optional=True,
+                configurable_blob=False,
             )
+            if raw_manifest is not None and manifest_id_read is None:
+                bundle_id_ok = False
     finally:
         os.close(parent_fd)
+
+    read_bundle_id = (
+        _BundleStatIdentity(
+            page=page_id_read,
+            manifest=manifest_id_read,
+            raw_sidecar=raw_sidecar_id_read,
+        )
+        if (bundle_id_ok and page_id_read is not None)
+        else None
+    )
 
     blob_sha256_pre = hashlib.sha256(raw_blob).hexdigest()
     manifest_sha256 = (
@@ -1374,6 +2067,15 @@ def _load_confined_verified_page_and_raw_bytes(
         sidecar_sha256,
         hmac_digest,
         bool(opts.strict_bolt_geometry),
+        eff_max_blob,
+        eff_max_decoded,
+    )
+    meta_key_store = (
+        str(resolved),
+        hmac_digest,
+        bool(opts.strict_bolt_geometry),
+        eff_max_blob,
+        eff_max_decoded,
     )
 
     cached = cache.get_by_digest(digest_key)
@@ -1386,6 +2088,22 @@ def _load_confined_verified_page_and_raw_bytes(
         _verify_cached_loaded_expectations(
             cached.loaded, opts, effective_unix_ts=eff_ts
         )
+        _enforce_mkkv_quant_policy(
+            cached.loaded.page,
+            allow_mla_int4=allow_mla_int4,
+            allow_mla_int4_fwht=allow_mla_int4_fwht,
+            allow_kv_int4_fwht=allow_kv_int4_fwht,
+        )
+        if read_bundle_id is not None and not eff_strict:
+            cache.put_path_meta(
+                meta_key_store,
+                _PathMetaEntry(
+                    bundle_id=read_bundle_id,
+                    loaded=cached.loaded,
+                    canonical_path=str(resolved),
+                ),
+                meta_gen_before,
+            )
         if use_immutable_path:
             cache.put_by_path(path_key, cached.loaded, raw_blob, allow_immutable=True)
         return cached.loaded, raw_blob
@@ -1400,8 +2118,17 @@ def _load_confined_verified_page_and_raw_bytes(
         if current_unix_ts is not None
         else (int(time.time()) if manifest_obj is not None else None)
     )
-    page = parse_mongrelkv_page_metadata(
-        raw_blob, strict_bolt_geometry=opts.strict_bolt_geometry
+    page = _parse_metadata_with_limits(
+        raw_blob,
+        strict_bolt_geometry=opts.strict_bolt_geometry,
+        max_blob_bytes=eff_max_blob,
+        max_decoded_bytes=eff_max_decoded,
+    )
+    _enforce_mkkv_quant_policy(
+        page,
+        allow_mla_int4=allow_mla_int4,
+        allow_mla_int4_fwht=allow_mla_int4_fwht,
+        allow_kv_int4_fwht=allow_kv_int4_fwht,
     )
     blob_sha256, blob_crc32 = verify_page_security(
         raw_blob,
@@ -1427,6 +2154,16 @@ def _load_confined_verified_page_and_raw_bytes(
         source_path=resolved,
     )
     cache.put_by_digest(digest_key, loaded)
+    if read_bundle_id is not None and not eff_strict:
+        cache.put_path_meta(
+            meta_key_store,
+            _PathMetaEntry(
+                bundle_id=read_bundle_id,
+                loaded=loaded,
+                canonical_path=str(resolved),
+            ),
+            meta_gen_before,
+        )
     if use_immutable_path:
         cache.put_by_path(path_key, loaded, raw_blob, allow_immutable=True)
     return loaded, raw_blob
@@ -1445,6 +2182,8 @@ def prepare_mongrel_kv_request(
     tenant_header: str | None = None,
     current_unix_ts: int | None = None,
     metadata_cache: MongrelKVMetadataCache | None = None,
+    hydrated_key_checker: Callable[[str], bool] | None = None,
+    strict_disk_reverify: bool | None = None,
 ) -> PreparedMongrelKV | None:
     """Validate and load a MongrelKV page for a DankAttn HTTP request (fail-closed)."""
     if not has_mongrel_kv_fields(body):
@@ -1531,8 +2270,14 @@ def prepare_mongrel_kv_request(
                 )
                 resident_hit = entry
             else:
-                page = parse_mongrelkv_page_metadata(
+                page = _parse_metadata_with_limits(
                     raw_wire_bytes, strict_bolt_geometry=opts.strict_bolt_geometry
+                )
+                _enforce_mkkv_quant_policy(
+                    page,
+                    allow_mla_int4=policy.allow_mla_int4,
+                    allow_mla_int4_fwht=policy.allow_mla_int4_fwht,
+                    allow_kv_int4_fwht=policy.allow_kv_int4_fwht,
                 )
                 blob_sha256, blob_crc32 = verify_page_security(
                     raw_wire_bytes,
@@ -1553,6 +2298,11 @@ def prepare_mongrel_kv_request(
                     source_path=Path(opts.page_handle),
                 )
         else:
+            eff_strict_req = (
+                strict_disk_reverify
+                if strict_disk_reverify is not None
+                else policy.strict_disk_reverify
+            )
             loaded, raw_wire_bytes = _load_confined_verified_page_and_raw_bytes(
                 opts.page,
                 allowed_dir=policy.allowed_dir,
@@ -1561,6 +2311,11 @@ def prepare_mongrel_kv_request(
                 current_unix_ts=current_unix_ts,
                 metadata_cache=metadata_cache,
                 immutable_page_cache=policy.immutable_page_cache,
+                hydrated_key_checker=hydrated_key_checker,
+                strict_disk_reverify=eff_strict_req,
+                allow_mla_int4=policy.allow_mla_int4,
+                allow_mla_int4_fwht=policy.allow_mla_int4_fwht,
+                allow_kv_int4_fwht=policy.allow_kv_int4_fwht,
             )
         has_sys_binding = (
             loaded.system_prompt_sha256 is not None
@@ -1626,6 +2381,42 @@ def prepare_mongrel_kv_request(
             f"MHSP prefix ({n_pos}) + prompt ({num_prompt_tokens}) exceeds serving context capacity ({policy.cap})"
         )
 
+    stat_fast_hit = resident_hit is None and len(raw_wire_bytes) == 0
+    wire_loader: Callable[[], bytes] | None = None
+    if stat_fast_hit:
+        pinned_opts = MongrelKVRequestOptions(
+            page=opts.page,
+            page_handle=None,
+            pos_offset=opts.pos_offset,
+            expected_crc32=loaded.crc32,
+            expected_sha256=loaded.sha256,
+            expected_system_prompt_sha256=opts.expected_system_prompt_sha256,
+            expected_base_fingerprint=opts.expected_base_fingerprint,
+            expected_tokenizer_fingerprint=opts.expected_tokenizer_fingerprint,
+            expected_adapter_fingerprint=opts.expected_adapter_fingerprint,
+            strict_bolt_geometry=opts.strict_bolt_geometry,
+            tenant_id=opts.tenant_id,
+        )
+
+        def _reload_verified_wire() -> bytes:
+            _, reloaded_raw = _load_confined_verified_page_and_raw_bytes(
+                pinned_opts.page,
+                allowed_dir=policy.allowed_dir,
+                opts=pinned_opts,
+                hmac_key=policy.hmac_key,
+                current_unix_ts=current_unix_ts,
+                metadata_cache=metadata_cache,
+                immutable_page_cache=False,
+                hydrated_key_checker=None,
+                strict_disk_reverify=True,
+                allow_mla_int4=policy.allow_mla_int4,
+                allow_mla_int4_fwht=policy.allow_mla_int4_fwht,
+                allow_kv_int4_fwht=policy.allow_kv_int4_fwht,
+            )
+            return reloaded_raw
+
+        wire_loader = _reload_verified_wire
+
     _, cache_salt = compute_mongrelkv_cache_key(
         model_key=model_key,
         page_sha256=loaded.sha256,
@@ -1642,4 +2433,6 @@ def prepare_mongrel_kv_request(
         cache_salt=cache_salt,
         page_ref=opts.page_handle or opts.page,
         tenant_id=effective_tenant or None,
+        wire_loader=wire_loader,
+        stat_fast_path_hit=stat_fast_hit,
     )
